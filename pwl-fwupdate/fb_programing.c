@@ -22,6 +22,7 @@
 
 #include "extra_fb_struct.h"
 #include "fdtl.h"
+#include "log.h"
 
 #define HEADER_BUF_SIZE   1024
 #define TEMP_IMAGE_FILE_BUF_SIZE   1024
@@ -177,11 +178,19 @@ int post_process_fastboot( fdtl_data_t *fdtl_data, FILE *fastboot_fp, int flash_
        sprintf( output_message, "\n%sfastboot output: %s \n", fdtl_data->g_prefix_string, fastboot_return_string);
        printf_fdtl_d( output_message );
 
-       pos = strstr( fastboot_return_string, "FAILED"); 
+       /* The line above reaches nobody: printf_fdtl_d() is gated on
+        * g_output_debug_message, which defaults to 0, and printf_fdtl_s() has its
+        * body commented out. This reply is what decides whether the main firmware
+        * gets written -- g_total_image_count is incremented below only when the
+        * module answers with a slot_ line -- so it has to be readable. */
+       PWL_LOG_DEBUG("fastboot return [step %d]: %s", flash_step, fastboot_return_string);
+
+       pos = strstr( fastboot_return_string, "FAILED");
        if( pos )
        {
           sprintf( output_message, "\n%sDownload failed -- %s \n", fdtl_data->g_prefix_string, fastboot_return_string+6 );
           printf_fdtl_s( output_message );
+          PWL_LOG_ERR("Download failed -- %s", fastboot_return_string+6 );
 
           if( fastboot_fp )    pclose( fastboot_fp );
           free(fastboot_return_string);
