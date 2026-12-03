@@ -37,11 +37,20 @@
 #include <sys/inotify.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
+#include <limits.h>
+#include <sys/utsname.h>
 #include <time.h>
+
+#include <fnmatch.h>
+#include <glob.h>
+#include <sys/stat.h>
+
 
 #include "pwl_fwupdate.h"
 #include "common.h"
 #include "dbus_common.h"
+#include "pwl_mm.h"
 #include "extra_fb_struct.h"
 #include "fdtl.h"
 
@@ -97,6 +106,9 @@ char g_imei[IMEI_MAX_LENGTH] = {0};
 gboolean g_need_cxp_reboot = FALSE;
 gboolean gb_del_tune_code_ret = FALSE;
 gboolean gb_set_oem_pri_ver_ret = FALSE;
+// TRUE only while set/clean_oem_pri_version() waits for madpt's reply
+// (guarded by g_mutex); see wait_oem_pri_reply().
+static gboolean g_oem_pri_waiting = FALSE;
 gboolean gb_set_pref_carrier_ret = FALSE;
 gboolean g_is_get_fw_ver = FALSE;
 gboolean g_retry_fw_update = FALSE;
@@ -108,6 +120,10 @@ gboolean g_retry_fw_update = FALSE;
 time_t   g_unreadable_retry_at = 0;
 gboolean g_unreadable_retry_startup = FALSE;
 gint     g_unreadable_retry_count = 0;
+// How many times one attempt asks for the AP version before it gives up and
+// leaves the module to the retry above (about 6 s apart, 20 s if pref does not
+// answer at all).
+#define AP_VER_READ_LIMIT              20
 gboolean g_has_update_include_fw_img = FALSE;
 gboolean g_has_update_include_oem_img = FALSE;
 gboolean g_only_flash_oem_image = FALSE;
@@ -135,6 +151,8 @@ gboolean g_is_fastboot_cmd_error = FALSE;
 int g_do_hw_reset_count;
 int g_fw_update_retry_count;
 void post_flash_recovery(void);
+void post_flash_handback(void);
+void mm_release_module(void);
 // Set by start_update_process_pcie() when it gave up before deciding
 // anything because the module did not answer (version or carrier). The
 // recovery-finish handler then asks for another check later rather than
@@ -188,17 +206,14 @@ pthread_mutex_t g_madpt_wait_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_madpt_wait_cond = PTHREAD_COND_INITIALIZER;
 
 // Process percent
-FILE *g_progress_fp = NULL;
-FILE *g_module_config_prompt_fp = NULL;
+// Dialogs are rendered by the per-user pwl-dialog agent: this daemon only
+// forwards dialog state to pwl-core over D-Bus (NotifyDialogMethod); it must
+// never spawn GUI programs into a user session itself.
+gboolean g_progress_dialog_open = FALSE;
+gboolean g_config_prompt_open = FALSE;
 int g_progress_percent = 0;
-char g_progress_percent_text[32];
 char g_progress_status[200];
-char g_progress_command[1024];
-char g_module_config_prompt_command[1024];
 char g_module_config_prompt_status[200];
-char env_variable[64] = {0};
-int env_variable_length = 64;
-char set_env_variable[256] = {0};
 
 // For pcie device
 char g_pcie_download_image_list[MAX_DONWLOAD_IMAGES][MAX_IMG_FILE_NAME_LEN];
@@ -298,45 +313,30 @@ char* get_oem_sku_id(char *ssid)
 
 }
 
-int get_env_variable(char env_variable[],int length)
+// Forward dialog content to pwl-core (NotifyDialogMethod); the per-user
+// pwl-dialog agent listens for the matching signal and renders the dialog
+// inside the user session.
+void notify_dialog(const char *dialog_type, const char *message, int percent)
 {
-    FILE *env_variable_fp = NULL;
-    FILE *env_variable_x11_fp = NULL;
-    char get_env_variable_cmd[] = "find /run/user -name \".mutter-Xwaylandauth*\" 2>/dev/null | head -1";
-    char get_env_variable_x11_cmd[] = "find /run/user/ -name \"Xauthority\" 2>/dev/null | head -1";
-    int ret = 0;
+    if (gp_proxy == NULL)
+        return;
+    pwl_core_call_notify_dialog_method(gp_proxy, dialog_type,
+                                       (message != NULL) ? message : "",
+                                       percent, NULL, NULL, NULL);
+}
 
-    env_variable_fp = popen(get_env_variable_cmd,"r");
-    if(NULL == env_variable_fp){
-        perror("get_env_variable error");
-        printf("open env_variable error\n");
-        return -1;
+void progress_dialog_open()
+{
+    notify_dialog("progress-open", g_progress_status, 1);
+    g_progress_dialog_open = TRUE;
+}
+
+void progress_dialog_close(const char *final_message)
+{
+    if (g_progress_dialog_open) {
+        notify_dialog("progress-close", final_message, 100);
+        g_progress_dialog_open = FALSE;
     }
-
-    ret = fread(env_variable, sizeof(char), length, env_variable_fp);
-    if(!ret){
-        printf("read env_variable error\n");
-        pclose(env_variable_fp);
-
-        env_variable_x11_fp = popen(get_env_variable_x11_cmd,"r");
-        if(NULL == env_variable_x11_fp){
-            perror("get_env_variable_x11 error");
-            printf("open get_env_variable_x11 error\n");
-            return -1;
-        }
-        ret = fread(env_variable,sizeof(char),length,env_variable_x11_fp);
-        if(!ret){
-            printf("read env_variable_x11 error\n");
-            pclose(env_variable_x11_fp);
-            return -1;
-        }
-        pclose(env_variable_x11_fp);
-    } else {
-        pclose(env_variable_fp);
-    }
-    // printf("env_var: %s\n", env_variable);
-    sprintf(set_env_variable, "export DISPLAY=\":0\"\nexport XDG_CURRENT_DESKTOP=\"ubuntu:GNOME\"\nexport XAUTHORITY=%s\n", env_variable);
-    return 0;
 }
 
 int detect_gpu_status() {
@@ -387,7 +387,6 @@ void update_progress_dialog(int percent_add, char *message, char *additional_mes
         g_progress_percent = 100;
     else
         g_progress_percent += percent_add;
-    sprintf(g_progress_percent_text, "%d\n", g_progress_percent);
 
 #if (0) // remove text status update on popup message box
     if (additional_message == NULL)
@@ -400,10 +399,8 @@ void update_progress_dialog(int percent_add, char *message, char *additional_mes
         strcpy(g_progress_status, additional_message);
     }
 #endif
-    if (g_progress_fp != NULL) {
-        fwrite(g_progress_percent_text, sizeof(char), strlen(g_progress_percent_text), g_progress_fp);
-        fwrite(g_progress_status, sizeof(char), strlen(g_progress_status), g_progress_fp);
-        fflush(g_progress_fp);
+    if (g_progress_dialog_open) {
+        notify_dialog("progress-update", g_progress_status, g_progress_percent);
     }
 }
 
@@ -508,8 +505,14 @@ void stop_modem_mgr()
 }
 
 void send_message_queue(uint32_t cid) {
-    mqd_t mq;
-    mq = mq_open(CID_DESTINATION(cid), O_WRONLY);
+    pwl_mq_t mq;
+    // Closed after the send; see send_message_reply() in common.c for what
+    // leaking one descriptor per message costs.
+    mq = pwl_mq_open(CID_DESTINATION(cid), 0);
+    if (mq == (pwl_mq_t) -1) {
+        PWL_LOG_ERR("mq_open %s failed: %s", CID_DESTINATION(cid), strerror(errno));
+        return;
+    }
 
     // message to be sent
     msg_buffer_t message;
@@ -518,26 +521,40 @@ void send_message_queue(uint32_t cid) {
     message.sender_id = PWL_MQ_ID_FWUPDATE;
 
     // msgsnd to send message
-    pwl_mq_send_timed(mq, &message, sizeof(message), cid);
+    if (pwl_mq_send(mq, &message, sizeof(message), 0) != 0)
+        PWL_LOG_ERR("request cid %s not sent: %s", cid_name[cid], strerror(errno));
+    pwl_mq_close(mq);
 }
 
 void send_message_queue_with_content(uint32_t cid, char *content) {
-    mqd_t mq;
-    mq = mq_open(CID_DESTINATION(cid), O_WRONLY);
+    pwl_mq_t mq;
+    // Closed after the send; see send_message_reply() in common.c for what
+    // leaking one descriptor per message costs.
+    mq = pwl_mq_open(CID_DESTINATION(cid), 0);
+    if (mq == (pwl_mq_t) -1) {
+        PWL_LOG_ERR("mq_open %s failed: %s", CID_DESTINATION(cid), strerror(errno));
+        return;
+    }
 
     // message to be sent
-    msg_buffer_t message;
+    msg_buffer_t message = {0};
     message.pwl_cid = cid;
     message.status = PWL_CID_STATUS_NONE;
     message.sender_id = PWL_MQ_ID_FWUPDATE;
-    strcpy(message.content, content);
+    if (!pwl_msg_set_content(&message, content)) {
+        PWL_LOG_ERR("request cid %s not sent: content does not fit", cid_name[cid]);
+        pwl_mq_close(mq);
+        return;
+    }
 
     // msgsnd to send message
-    pwl_mq_send_timed(mq, &message, sizeof(message), cid);
+    if (pwl_mq_send(mq, &message, sizeof(message), 0) != 0)
+        PWL_LOG_ERR("request cid %s not sent: %s", cid_name[cid], strerror(errno));
+    pwl_mq_close(mq);
 }
 
 void* msg_queue_thread_func(void *args) {
-    mqd_t mq;
+    pwl_mq_t mq;
     struct mq_attr attr;
     msg_buffer_t message;
 
@@ -547,14 +564,26 @@ void* msg_queue_thread_func(void *args) {
     attr.mq_msgsize = sizeof(message);
     attr.mq_curmsgs = 0;
 
-    /* create the message queue */
-    mq = mq_open(PWL_MQ_PATH_FWUPDATE, O_CREAT | O_RDONLY, 0644, &attr);
+    /* create the message queue, owner-only: a stale queue keeps its old
+     * mode across daemon restarts, so drop it first */
+    mq = pwl_mq_create(PWL_MQ_PATH_FWUPDATE, 0600);   /* drops a stale queue first (F8) */
 
     while (1) {
         ssize_t bytes_read;
 
         /* receive the message */
-        bytes_read = mq_receive(mq, (gchar *)&message, sizeof(message), NULL);
+        bytes_read = pwl_mq_receive(mq, &message, sizeof(message), 0);
+        if (bytes_read < 0) {
+            /* A signal interrupts msgrcv(): receive again. Anything else
+             * (the queue removed under us, a bad message size) would repeat
+             * at once, so log it and wait a second instead of handling the
+             * previous message again. */
+            if (errno != EINTR) {
+                PWL_LOG_ERR("message queue receive failed: %s", strerror(errno));
+                sleep(1);
+            }
+            continue;
+        }
 
         print_message_info(&message);
         update_cid_record(g_pwl_cid_map, message.pwl_cid, message.status);
@@ -725,11 +754,23 @@ void* msg_queue_thread_func(void *args) {
                 pthread_cond_signal(&g_cond);
                 break;
             case PWL_CID_SET_OEM_PRI_VERSION:
+                // After the OEM PRI reset the module answers AT late, and a
+                // reply can come after the waiter gave up. Waking g_cond
+                // then would end whatever wait comes next (ATI, carrier...)
+                // as if its own reply had arrived. Only wake a waiter that
+                // is waiting for this one.
+                pthread_mutex_lock(&g_mutex);
+                if (!g_oem_pri_waiting) {
+                    pthread_mutex_unlock(&g_mutex);
+                    PWL_LOG_INFO("Late reply to SET_OEM_PRI_VERSION (status %d) after its wait ended, ignored", message.status);
+                    break;
+                }
                 if (message.status == PWL_CID_STATUS_OK) {
                     gb_set_oem_pri_ver_ret = TRUE;
                     if (DEBUG) PWL_LOG_DEBUG("Set oem pri version result: %s", message.response);
                 }
                 pthread_cond_signal(&g_cond);
+                pthread_mutex_unlock(&g_mutex);
                 break;
             case PWL_CID_GET_SIM_CARRIER:
                 if (message.status == PWL_CID_STATUS_OK) {
@@ -758,11 +799,15 @@ void* msg_queue_thread_func(void *args) {
                 pthread_cond_signal(&g_cond);
                 break;
             case PWL_CID_GET_CXP_REBOOT_FLAG:
-                if (strlen(message.response) > 0) {
-                    if (strncmp(message.response, "1", 1) == 0)
-                        g_need_cxp_reboot = TRUE;
-                    else
-                        g_need_cxp_reboot = FALSE;
+                // pwl-pref hands a "1" out once. Keep it until the CXP
+                // reboot runs (or is skipped, without MRST) or a flash
+                // resets the module: a "0" from a later check must not drop
+                // it. Another restart in between (pwl-core's recovery) does
+                // not clear it, so the CXP reboot still runs after that.
+                if (strlen(message.response) > 0 && strncmp(message.response, "1", 1) == 0) {
+                    if (!g_need_cxp_reboot)
+                        PWL_LOG_INFO("[CXP] pwl-pref: CXP reboot needed");
+                    g_need_cxp_reboot = TRUE;
                 }
                 pthread_cond_signal(&g_cond);
                 break;
@@ -834,13 +879,32 @@ void* msg_queue_thread_func(void *args) {
     return NULL;
 }
 
+void signal_callback_notice_module_recovery_finish(int type);
+
+// Runs on the main loop, where pwl_core's recovery-finish signal runs the
+// same check, so the two cannot overlap: g_is_fw_update_processing is not
+// locked and is set only after the flz is unpacked and the versions read.
+static gboolean retry_fw_check_pcie_cb(gpointer data) {
+    signal_callback_notice_module_recovery_finish(PCIE_UPDATE_BASE_FLZ);
+    return G_SOURCE_REMOVE;
+}
+
 void* monitor_retry_func(void *args) {
     while (TRUE) {
         sleep(5);
         if (g_retry_fw_update) {
             g_retry_fw_update = FALSE;
             PWL_LOG_INFO("Retry firmware update...");
-            start_update_process(FALSE, FALSE);
+            if (g_device_type == PWL_DEVICE_TYPE_PCIE) {
+                // The PCIe module has its own flow: the check the module-
+                // recovery signal runs (look at the flz, flash when needed,
+                // bounded retries). This thread used to run the USB flow
+                // for every device type; the flag is read on every madpt
+                // restart, on PCIe too.
+                g_idle_add(retry_fw_check_pcie_cb, NULL);
+            } else {
+                start_update_process(FALSE, FALSE);
+            }
         }
         if (g_unreadable_retry_at != 0 && time(NULL) >= g_unreadable_retry_at) {
             g_unreadable_retry_at = 0;
@@ -1222,6 +1286,11 @@ gint get_image_version(char *image_file_name, char *ver_info)
     unsigned char v_he[512];
     unsigned int size, len;
 
+    if (fp == NULL) {
+        PWL_LOG_ERR("get_image_version: open %s failed", image_file_name);
+        return -1;
+    }
+
     memset(id, 0, sizeof(id));
     memset(hsize, 0, sizeof(hsize));
 
@@ -1232,24 +1301,31 @@ gint get_image_version(char *image_file_name, char *ver_info)
     len = fread(hsize, 1, 4, fp);
     size = (hsize[3]<<24)+(hsize[2]<<16)+(hsize[1]<<8)+hsize[0];
 
-    if( 0 == size ) 
+    if( 0 == size )
     {
         //printf("No firmware info.\n");
+        fclose(fp);
         return -1;
     }
+
+    // The header size comes from the (untrusted) image; never let fread write
+    // past v_he.
+    if (size > sizeof(v_he))
+        size = sizeof(v_he);
 
     memset(v_he, 0, sizeof(v_he));
     fseek(fp, 26, SEEK_SET);
     len = fread(v_he, 1, size, fp);
-    if( len < size ) 
+    if( len < size )
     {
          //printf("TLV header check fail.\n");
+         fclose(fp);
          return -1;
     }
 
     int record_start = 0;
 
-    while( record_start < size )
+    while( record_start + 3 <= (int)size )
     {
         int length = 0;
 
@@ -1259,7 +1335,17 @@ gint get_image_version(char *image_file_name, char *ver_info)
 
         length = (tmp_length[1] << 8) + tmp_length[0];
 
-        char tmp[length];
+        // 'length' is attacker-controlled; clamp it to the bytes actually
+        // available in v_he so the memcpy below cannot read out of bounds.
+        int available = (int)size - (record_start + 3);
+        if (length < 0 || available < 0) {
+            break;
+        }
+        if (length > available) {
+            length = available;
+        }
+
+        char tmp[length + 1];
         memset(tmp, 0, sizeof(tmp));
         memcpy(tmp, v_he+record_start+3, length);
 
@@ -1361,14 +1447,13 @@ void close_progress_msg_box(int close_type) {
         default:
             break;
     }
-    if (g_progress_fp != NULL) {
+    if (g_progress_dialog_open) {
         g_progress_percent = 98;
         if (DEBUG) PWL_LOG_DEBUG("close message: %s", close_message);
         update_progress_dialog(1, NULL, close_message);
         g_usleep(1000*1000*3);
         update_progress_dialog(1, NULL, close_message);
-        pclose(g_progress_fp);
-        g_progress_fp = NULL;
+        progress_dialog_close(close_message);
     }
 }
 
@@ -1538,10 +1623,7 @@ int download_process( void *argu_ptr, gboolean efs_recovery_mode ) {
         fdtl_data->download_process_state = DOWNLOAD_FAILED;
         fdtl_data->error_code = SWITCHING_TO_DOWNLOAD_MODE_FAILED;
         g_usleep(1000*1000*3);
-        if (g_progress_fp != NULL) {
-            pclose(g_progress_fp);
-            g_progress_fp = NULL;
-        }
+        progress_dialog_close(NULL);
         return SWITCHING_TO_DOWNLOAD_MODE_FAILED;
     }
     //elapsed_time = get_time_info(0) - raw_time;
@@ -1688,9 +1770,8 @@ int download_process( void *argu_ptr, gboolean efs_recovery_mode ) {
     // holds the device it opened before the flash so every open through it
     // fails, and ModemManager races the slow first boot with its 5 s unlock
     // budget, loses, and parks the modem in low power. Hold ModemManager off,
-    // wait for the module, unlock it, then let ModemManager in -- before
-    // madpt is told to reconnect. The strict-snap host integration does the
-    // same for the same reason.
+    // wait for the module and unlock it. ModemManager is let in only at the
+    // end, by post_flash_handback(), after madpt's OEM PRI reset.
     post_flash_recovery();
     elapsed_time = get_time_info(0) - raw_time;
     sprintf( output_message, "\n%sModule boot up completed, Elapsed time: %02dm:%02ds \n", fdtl_data->g_prefix_string, elapsed_time/60, elapsed_time%60 );
@@ -1752,6 +1833,8 @@ int download_process( void *argu_ptr, gboolean efs_recovery_mode ) {
     if (get_ati_info() != 0)
         PWL_LOG_ERR("Get ATI fail.");
 
+    post_flash_handback();
+
     close( fdtl_data->g_usb_at_cmd );
     free(recv_buffer);
     free(send_buffer);
@@ -1765,10 +1848,7 @@ int download_process( void *argu_ptr, gboolean efs_recovery_mode ) {
     update_progress_dialog(1, "Exit download process.", "#The Modem update Success!\\n\\n\n");
     g_usleep(1000*1000*3);
     update_progress_dialog(1, "Exit download process.", "#The Modem update Success!\\n\\n\n");
-    if (g_progress_fp != NULL) {
-        pclose(g_progress_fp);
-        g_progress_fp = NULL;
-    }
+    progress_dialog_close("#The Modem update Success!\\n\\n\n");
     fdtl_data->download_process_state = DOWNLOAD_COMPLETED;
     fdtl_data->error_code = 1;
     return 1;
@@ -1914,8 +1994,8 @@ INOTIFY_AGAIN:
                                         // Check if need cxp reboot
                                         if (g_need_cxp_reboot) {
                                             g_need_cxp_reboot = FALSE;
-                                            if (DEBUG) PWL_LOG_DEBUG("[CXP] Do reboot");
-                                            switch_t7xx_mode(MODE_HW_RESET);
+                                            PWL_LOG_INFO("[CXP] the SIM changed to or from a CXP carrier: restarting the module");
+                                            do_cxp_reboot();
                                         }
                                     } else {
                                         PWL_LOG_DEBUG("Another update processing on going, ignore.");
@@ -2191,8 +2271,130 @@ gint get_sku_id()
 
 #define POST_FLASH_READY_TIMEOUT_SEC   180   // first boot on new firmware: how long to wait for AT
 #define POST_FLASH_UNLOCK_TRIES        3
+#define HANDBACK_READY_TIMEOUT_SEC     60    // module answered ATI just before; this is only a guard
 #define PWL_UNLOCK_BIN                 "/opt/pwl/pwl-unlock/pwl_unlock"
 #define FCC_UNLOCK_STATUS_FILE         "/run/pwl/fcc-unlock.status"
+
+#define MM_RUNTIME_MASK                "/run/systemd/system/ModemManager.service"
+
+// ModemManager across a flash. deb: stopped and runtime-masked (below).
+// Inside a snap (the SNAP line, same code): InhibitDevice instead, see
+// mm_inhibit_module(). On this line InhibitDevice is used for the CXP
+// reboot only (mm_hold_off_for_cxp()).
+#define MM_INHIBIT_WAIT_SEC            60    // ModemManager's probe + modem creation take 15 to 30 s
+#define CXP_MM_INHIBIT_WAIT_SEC        30    // the module is ready then, ModemManager normally has its modem
+static char g_mm_inhibited_uid[160] = "";
+static char g_mm_inhibit_owner[64] = "";       // ModemManager's unique bus name when we inhibited it
+static gboolean g_mm_stopped_for_flash = FALSE;   // we stopped ModemManager.service
+static time_t g_post_flash_t0 = 0;
+
+// The flag the other daemons read (pwl_mm_wait_settled): while it exists
+// ModemManager is held off the module and no modem object will appear, so
+// a daemon that starts meanwhile (madpt after the flash) must not wait.
+static void mm_inhibit_flag(gboolean on) {
+    const char *f = PWL_MM_INHIBIT_FLAG_FILE;
+    if (on) {
+        FILE *fp = fopen(f, "w");
+        if (fp) fclose(fp); else PWL_LOG_ERR("cannot write %s", f);
+    } else {
+        unlink(f);
+    }
+}
+
+// Keep ModemManager off the module: InhibitDevice on its device (the USB
+// device, or the PCI device on PCIe).
+// ModemManager only takes the inhibit once the modem object is exported,
+// which after a re-enumeration, a bind or a ModemManager restart is some
+// 20 to 35 s after the port appears (probe, creation, initialization;
+// 2026-10-29 on test-9). Until then it answers "not yet", and this waits
+// for it, up to wait_sec of waiting (the calls themselves can be slow and
+// do not count): a flash that went ahead without the inhibit (until
+// 2026-10-29) had ModemManager probe the re-enumerated module while the FCC
+// unlock used it, and ModemManager 1.25.95 crashed on that 3 times out of 3
+// (L5-3, 2026-10-28). No MBIM port at all (the module sits in fastboot)
+// means nothing to inhibit now. An inhibit this process already holds is
+// kept as long as the same ModemManager process is on the bus: it cannot
+// be asked about (an inhibited device has no device object, so
+// InhibitDevice says NotFound for it, 2026-10-29 08:57) and it only goes
+// away with that process. One whose call timed out on our side is found
+// by asking again (ALREADY; 2026-10-29 08:24: ModemManager had it in place
+// and nobody knew). Returns TRUE when ModemManager is held off.
+static gboolean mm_inhibit_module(int wait_sec, const char *when) {
+    char uid[160] = "", owner[64] = "";
+    int waited = 0;
+    gboolean said_waiting = FALSE;
+    if (g_mm_inhibited_uid[0] != 0) {
+        if (pwl_mm_owner(owner, sizeof owner) && strcmp(owner, g_mm_inhibit_owner) == 0)
+            return TRUE;
+        PWL_LOG_INFO("ModemManager restarted since we inhibited it (%s, now %s): the inhibit is gone",
+                     g_mm_inhibit_owner, owner[0] ? owner : "nobody");
+        g_mm_inhibited_uid[0] = 0;
+    }
+    gboolean usb = pwl_get_device_type() == PWL_DEVICE_TYPE_USB;
+    for (;;) {
+        int have_port;
+        if (usb) {
+            glob_t ports;
+            have_port = glob("/sys/class/usbmisc/cdc-wdm*", 0, NULL, &ports) == 0;
+            globfree(&ports);
+        } else {
+            gchar port[32];
+            have_port = pwl_find_mbim_port(port, sizeof(port));
+        }
+        if (!have_port) {
+            PWL_LOG_INFO("no MBIM port: nothing for ModemManager to inhibit %s", when);
+            return FALSE;
+        }
+        if (!pwl_mm_running()) {
+            PWL_LOG_INFO("ModemManager is not running: nothing to inhibit %s", when);
+            return FALSE;
+        }
+        // the uid: the modem object's Device property, else (USB only) the
+        // sysfs path of the USB device (the same string), which also asks
+        // about a device ModemManager has no modem object for yet. On PCIe
+        // there is no such fallback: wait for the modem object.
+        if (!pwl_mm_find_modem(NULL, 0, uid, sizeof uid) || uid[0] == 0) {
+            if (!usb) {
+                uid[0] = 0;
+            } else if (!pwl_mm_usb_uid(uid, sizeof uid)) {
+                PWL_LOG_ERR("cannot tell the module's uid; going ahead without inhibiting ModemManager %s", when);
+                return FALSE;
+            }
+        }
+        pwl_mm_inhibit_result r = uid[0] ? pwl_mm_inhibit_try(uid) : PWL_MM_INHIBIT_NOT_YET;
+        if (r == PWL_MM_INHIBIT_DONE || r == PWL_MM_INHIBIT_ALREADY) {
+            if (said_waiting)
+                PWL_LOG_INFO("ModemManager inhibited %s after %d s of waiting", when, waited);
+            g_strlcpy(g_mm_inhibited_uid, uid, sizeof g_mm_inhibited_uid);
+            if (!pwl_mm_owner(g_mm_inhibit_owner, sizeof g_mm_inhibit_owner))
+                g_mm_inhibit_owner[0] = 0;
+            mm_inhibit_flag(TRUE);
+            return TRUE;
+        }
+        if (r == PWL_MM_INHIBIT_FAILED) {
+            PWL_LOG_ERR("could not inhibit ModemManager %s; going ahead without", when);
+            return FALSE;
+        }
+        if (waited >= wait_sec) {
+            PWL_LOG_ERR("no ModemManager modem to inhibit %s%s; going ahead without", when,
+                        wait_sec > 0 ? " after waiting" : "");
+            return FALSE;
+        }
+        if (!said_waiting) {
+            PWL_LOG_INFO("waiting for ModemManager's modem object to inhibit it %s", when);
+            said_waiting = TRUE;
+        }
+        sleep(2);
+        waited += 2;
+    }
+}
+
+static void mm_hold_off_before_flash(void) {
+    if (!pwl_in_snap() || pwl_get_device_type() != PWL_DEVICE_TYPE_USB)
+        return;
+    mm_inhibit_module(MM_INHIBIT_WAIT_SEC, "before the flash");
+}
+
 
 static void read_unlock_status(char *buf, size_t len) {
     buf[0] = 0;
@@ -2204,25 +2406,108 @@ static void read_unlock_status(char *buf, size_t len) {
     fclose(fp);
 }
 
+// Run pwl_unlock up to POST_FLASH_UNLOCK_TRIES times; `when` names the step
+// in the log ("after the flash", "at the end of the update").
+static void post_flash_unlock(const char *when) {
+    char status[64];
+    for (int i = 1; i <= POST_FLASH_UNLOCK_TRIES; i++) {
+        unlink(FCC_UNLOCK_STATUS_FILE);   // a verdict from before the flash must not count
+        // no dispatcher budget here: let the unlock wait longer for the
+        // MBIM open (test-9 2026-09-24 09:04: 4 s was not enough on the
+        // first try after a flash, the second try passed)
+        if (system("PWL_UNLOCK_OPEN_WAIT=20 " PWL_UNLOCK_BIN " >/dev/null 2>&1") == -1)
+            PWL_LOG_ERR("could not run %s", PWL_UNLOCK_BIN);
+        read_unlock_status(status, sizeof status);
+        if (strcmp(status, "ok") == 0) {
+            PWL_LOG_INFO("FCC unlock passed %s (try %d/%d)", when, i, POST_FLASH_UNLOCK_TRIES);
+            return;
+        }
+        PWL_LOG_ERR("FCC unlock %s did not pass (%s), try %d/%d", when, status[0] ? status : "no verdict", i, POST_FLASH_UNLOCK_TRIES);
+        if (i < POST_FLASH_UNLOCK_TRIES)
+            sleep(5);
+    }
+}
+
+// Give the module back to ModemManager: start it again if we stopped it
+// for a flash, or lift the inhibit (the CXP reboot). Called by
+// post_flash_handback(), as a safety net by the caller of
+// download_process(), and after the CXP reboot.
+void mm_release_module(void) {
+    if (g_mm_stopped_for_flash) {
+        if (system("systemctl unmask --runtime ModemManager.service 2>/dev/null") != 0)
+            PWL_LOG_ERR("ModemManager unmask failed");
+        if (system("systemctl start ModemManager.service 2>/dev/null") != 0)
+            PWL_LOG_ERR("ModemManager start failed");
+        g_mm_stopped_for_flash = FALSE;
+        mm_inhibit_flag(FALSE);
+    }
+    if (g_mm_inhibited_uid[0] == 0)
+        return;
+    pwl_mm_inhibit(g_mm_inhibited_uid, FALSE);
+    g_mm_inhibited_uid[0] = 0;
+    g_mm_inhibit_owner[0] = 0;
+    mm_inhibit_flag(FALSE);
+}
+
+// A runtime mask left behind by an earlier run of this service (it died or
+// was restarted while holding ModemManager off) would keep ModemManager down
+// until the next reboot. Ours is the only one we know of: a link to /dev/null
+// in /run.
+static void mm_clear_stale_mask(void) {
+    char target[64];
+    ssize_t n = readlink(MM_RUNTIME_MASK, target, sizeof target - 1);
+    if (n < 0)
+        return;
+    target[n] = 0;
+    if (strcmp(target, "/dev/null") != 0)
+        return;
+    PWL_LOG_INFO("ModemManager was left masked by an earlier run; unmasking and starting it");
+    if (system("systemctl unmask --runtime ModemManager.service 2>/dev/null") != 0)
+        PWL_LOG_ERR("ModemManager unmask failed");
+    if (system("systemctl start ModemManager.service 2>/dev/null") != 0)
+        PWL_LOG_ERR("ModemManager start failed");
+}
+
 // The module has just come back on its new firmware. For a while after that
 // first boot it answers MBIM and AT slowly (WCL 2026-09-23 15:40: the fw
 // version query took 15 s per try, an MBIM open over 4 s), and ModemManager's
 // enable -- radio on, then the FCC unlock hook with its 5 s budget -- loses
 // that race every time; after the failed enable it parks the modem in low
 // power, where the module answers nothing at all, and no retry helps. So
-// keep ModemManager away from the module until it answers promptly, run the
-// unlock ourselves, and only then let ModemManager probe it: the module is
-// then idle, unlocked, and the enable goes through without any hook.
+// keep ModemManager away from the module until it answers promptly and run
+// the unlock ourselves. ModemManager stays off after that: madpt resets the
+// module once more for the OEM PRI, see post_flash_handback().
 void post_flash_recovery(void) {
-    gboolean have_mm = (system("systemctl list-unit-files ModemManager.service >/dev/null 2>&1") == 0);
+    gboolean snap = pwl_in_snap();
+    gboolean have_mm = !snap && system("systemctl list-unit-files ModemManager.service >/dev/null 2>&1") == 0;
     time_t t0 = time(NULL);
+    g_post_flash_t0 = t0;
     PWL_LOG_INFO("module re-enumerated after the flash: holding ModemManager off until the module is ready and unlocked");
-    if (have_mm && system("systemctl stop ModemManager.service 2>/dev/null") != 0)
-        PWL_LOG_ERR("ModemManager stop failed");
-    // the proxy still holds the device it opened before the flash; the next
-    // open spawns a fresh one
-    if (system("pkill -x mbim-proxy 2>/dev/null") == -1)
-        PWL_LOG_ERR("pkill mbim-proxy failed to run");
+    if (have_mm) {
+        // a plain stop is not enough: any D-Bus client asking for
+        // org.freedesktop.ModemManager1 brings it straight back (WCL
+        // 2026-10-22 14:22:05: geoclue at the desktop login, mid-hold, and
+        // ModemManager's unlock hook lost the race again). A runtime mask
+        // blocks that activation and is gone after a reboot.
+        if (system("systemctl mask --runtime ModemManager.service 2>/dev/null") != 0)
+            PWL_LOG_ERR("ModemManager mask failed");
+        if (system("systemctl stop ModemManager.service 2>/dev/null") != 0)
+            PWL_LOG_ERR("ModemManager stop failed");
+        g_mm_stopped_for_flash = TRUE;
+        // held off the module as with the inhibit: madpt restarts during
+        // the hold and must not wait for a ModemManager that is masked
+        mm_inhibit_flag(TRUE);
+    }
+    if (!snap) {
+        // the proxy still holds the device it opened before the flash; the
+        // next open spawns a fresh one
+        if (system("pkill -x mbim-proxy 2>/dev/null") == -1)
+            PWL_LOG_ERR("pkill mbim-proxy failed to run");
+    } else {
+        // snap: the inhibit from before the flash usually still holds
+        // (ALREADY); when it does not, one try only (SNAP line, 2026-10-29)
+        mm_inhibit_module(0, "after the re-enumeration");
+    }
     sleep(1);
 
     int category = PWL_IOT_UNKNOWN;
@@ -2233,30 +2518,37 @@ void post_flash_recovery(void) {
         sleep(3);
     }
     if (category == PWL_IOT_UNKNOWN) {
-        PWL_LOG_ERR("module still not answering AT %ld s after re-enumeration; letting ModemManager try anyway", (long)(time(NULL) - t0));
+        PWL_LOG_ERR("module still not answering AT %ld s after re-enumeration; going on without the FCC unlock", (long)(time(NULL) - t0));
     } else {
         PWL_LOG_INFO("module answers AT %ld s after re-enumeration; running the FCC unlock", (long)(time(NULL) - t0));
-        char status[64];
-        for (int i = 1; i <= POST_FLASH_UNLOCK_TRIES; i++) {
-            unlink(FCC_UNLOCK_STATUS_FILE);   // a verdict from before the flash must not count
-            // no dispatcher budget here: let the unlock wait longer for the
-            // MBIM open (test-9 2026-09-24 09:04: 4 s was not enough on the
-            // first try after a flash, the second try passed)
-            if (system("PWL_UNLOCK_OPEN_WAIT=20 " PWL_UNLOCK_BIN " >/dev/null 2>&1") == -1)
-                PWL_LOG_ERR("could not run %s", PWL_UNLOCK_BIN);
-            read_unlock_status(status, sizeof status);
-            if (strcmp(status, "ok") == 0) {
-                PWL_LOG_INFO("FCC unlock passed after the flash (try %d/%d)", i, POST_FLASH_UNLOCK_TRIES);
-                break;
-            }
-            PWL_LOG_ERR("FCC unlock after the flash did not pass (%s), try %d/%d", status[0] ? status : "no verdict", i, POST_FLASH_UNLOCK_TRIES);
-            if (i < POST_FLASH_UNLOCK_TRIES)
-                sleep(5);
-        }
+        post_flash_unlock("after the flash");
     }
-    if (have_mm && system("systemctl start ModemManager.service 2>/dev/null") != 0)
-        PWL_LOG_ERR("ModemManager start failed");
-    PWL_LOG_INFO("ModemManager back on the module %ld s after re-enumeration", (long)(time(NULL) - t0));
+}
+
+// The end of the update: unlock once more and only now let ModemManager in.
+// Handing the module back right after the first re-enumeration was too
+// early: madpt then resets it for the OEM PRI, ModemManager runs its own
+// unlock hook on the second boot with its 5 s budget, loses ("forcing exit
+// on fcc unlock operation", every flash on WCL 2026-10-13..15), fails to
+// enable, and NetworkManager takes that as "user-requested" and does not
+// reconnect -- mobile data stayed off after the update.
+void post_flash_handback(void) {
+    if (!g_mm_stopped_for_flash && g_mm_inhibited_uid[0] == 0)
+        return;
+    time_t t1 = time(NULL);
+    int category = PWL_IOT_UNKNOWN;
+    while (time(NULL) - t1 < HANDBACK_READY_TIMEOUT_SEC) {
+        category = pwl_module_fw_category();
+        if (category != PWL_IOT_UNKNOWN)
+            break;
+        sleep(3);
+    }
+    if (category == PWL_IOT_UNKNOWN)
+        PWL_LOG_ERR("module not answering AT at the end of the update; letting ModemManager try anyway");
+    else
+        post_flash_unlock("at the end of the update");
+    mm_release_module();
+    PWL_LOG_INFO("ModemManager back on the module %ld s after re-enumeration", (long)(time(NULL) - g_post_flash_t0));
 }
 
 gint get_carrier_id() {
@@ -2287,7 +2579,9 @@ gint get_carrier_id() {
 
 gint get_cxp_reboot_flag() {
     int err, retry = 0;
-    g_need_cxp_reboot = FALSE;
+    // Not cleared here: a "1" taken by a check that then stopped half way
+    // (module did not answer, retried later) must survive to the retry,
+    // since pwl-pref gives it out only once.
     while (retry < PWL_FW_UPDATE_RETRY_LIMIT) {
         err = 0;
         send_message_queue(PWL_CID_GET_CXP_REBOOT_FLAG);
@@ -2541,26 +2835,42 @@ gint del_tune_code()
     return -1;
 }
 
-int clean_oem_pri_version() {
-    int err, ret, retry = 0;
+// Send SET_OEM_PRI_VERSION with `ver` and wait up to PWL_CMD_TIMEOUT_SEC
+// for its own reply. The waiting flag is raised before the send, so a fast
+// reply is not lost, and dropped after the wait, so a late one is ignored
+// by the receive thread instead of waking the next waiter on g_cond.
+// Returns TRUE when madpt answered OK.
+static gboolean wait_oem_pri_reply(const char *ver) {
+    struct timespec deadline;
+    gboolean ok;
+
+    pthread_mutex_lock(&g_mutex);
     gb_set_oem_pri_ver_ret = FALSE;
+    g_oem_pri_waiting = TRUE;
+    pthread_mutex_unlock(&g_mutex);
+
+    send_message_queue_with_content(PWL_CID_SET_OEM_PRI_VERSION, (char *)ver);
+
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += PWL_CMD_TIMEOUT_SEC;
+    pthread_mutex_lock(&g_mutex);
+    while (!gb_set_oem_pri_ver_ret) {
+        if (pthread_cond_timedwait(&g_cond, &g_mutex, &deadline) != 0)
+            break;   // timed out; a wakeup without our flag waits on
+    }
+    ok = gb_set_oem_pri_ver_ret;
+    g_oem_pri_waiting = FALSE;
+    pthread_mutex_unlock(&g_mutex);
+    return ok;
+}
+
+int clean_oem_pri_version() {
+    int retry = 0;
 
     while (retry < PWL_FW_UPDATE_RETRY_LIMIT) {
         PWL_LOG_DEBUG("Clean oem pri version");
-        err = 0;
-        send_message_queue_with_content(PWL_CID_SET_OEM_PRI_VERSION, "DPV00.00.00.00");
-
-        pthread_mutex_lock(&g_mutex);
-        struct timespec timeout;
-        clock_gettime(CLOCK_REALTIME, &timeout);
-        timeout.tv_sec += PWL_CMD_TIMEOUT_SEC;
-        ret = pthread_cond_timedwait(&g_cond, &g_mutex, &timeout);
-        if (ret == ETIMEDOUT || ret != 0) {
+        if (!wait_oem_pri_reply("DPV00.00.00.00")) {
             PWL_LOG_ERR("Clean oem pri version error, retry!");
-            err = 1;
-        }
-        pthread_mutex_unlock(&g_mutex);
-        if (err || !gb_set_oem_pri_ver_ret) {
             retry++;
             continue;
         }
@@ -2571,31 +2881,17 @@ int clean_oem_pri_version() {
 
 gint set_oem_pri_version()
 {
-    int err, ret, retry = 0;
+    int retry = 0;
     PWL_LOG_DEBUG("Set oem pri version");
-    gb_set_oem_pri_ver_ret = FALSE;
 
+    if (!strstr(g_device_package_ver, "DPV")) {
+        PWL_LOG_INFO("Skip oem pri set");
+        return 0;
+    }
     while (retry < PWL_FW_UPDATE_RETRY_LIMIT)
     {
-        err = 0;
-        if (strstr(g_device_package_ver, "DPV")) {
-            send_message_queue_with_content(PWL_CID_SET_OEM_PRI_VERSION, g_device_package_ver);
-        } else {
-            PWL_LOG_INFO("Skip oem pri set");
-            return 0;
-        }
-
-        pthread_mutex_lock(&g_mutex);
-        struct timespec timeout;
-        clock_gettime(CLOCK_REALTIME, &timeout);
-        timeout.tv_sec += PWL_CMD_TIMEOUT_SEC;
-        ret = pthread_cond_timedwait(&g_cond, &g_mutex, &timeout);
-        if (ret == ETIMEDOUT || ret != 0) {
+        if (!wait_oem_pri_reply(g_device_package_ver)) {
             PWL_LOG_ERR("Set oem pri version error, retry!");
-            err = 1;
-        }
-        pthread_mutex_unlock(&g_mutex);
-        if (err || !gb_set_oem_pri_ver_ret) {
             retry++;
             continue;
         }
@@ -2744,16 +3040,23 @@ int get_oempri_reset_state(char *response) {
 }
 
 int get_oem_version_from_file(char *oem_file_name, char *oem_version) {
-    char filename[strlen(oem_file_name) + 1];
-    char sar_tuner_ver[30];
-    strcpy(filename, oem_file_name);
+    // Only the base name carries the version. Tokenising the whole path
+    // works only while the directory part before its first underscore is
+    // short enough for sar_tuner_ver.
+    const char *base = strrchr(oem_file_name, '/');
+    base = (base != NULL) ? base + 1 : oem_file_name;
+
+    char filename[strlen(base) + 1];
+    char sar_tuner_ver[30] = {0};
+    strcpy(filename, base);
 
     char *p;
     p = strtok(filename, "_");
 
     while (p != NULL) {
         if (!strstr(p, ".cfw")) {
-            strcpy(sar_tuner_ver, p);
+            // Bounded: a malformed name must not overflow sar_tuner_ver.
+            snprintf(sar_tuner_ver, sizeof(sar_tuner_ver), "%s", p);
             p = strtok(NULL, "_");
         } else {
             break;
@@ -3228,30 +3531,20 @@ void restart_madpt_and_fwupdate_service() {
     PWL_LOG_DEBUG("Restart madpt and fwupdate service");
     sleep(3);
     send_message_queue_with_content(PWL_CID_MADPT_RESTART, "FALSE");
-    if (g_progress_fp != NULL) {
-        fprintf(g_progress_fp, "100\n");
-        fflush(g_progress_fp);
-        pclose(g_progress_fp);
-        g_progress_fp = NULL;
-    }
+    progress_dialog_close(NULL);
     dismiss_module_config_prompt() ;
     exit(1);
 }
 
 void show_module_config_prompt() {
-    if (g_module_config_prompt_fp != NULL) {
-        pclose(g_module_config_prompt_fp);
-        g_module_config_prompt_fp = NULL;
-    }
-    g_module_config_prompt_fp = popen(g_module_config_prompt_command,"w");
+    notify_dialog("config-open", g_module_config_prompt_status, 50);
+    g_config_prompt_open = TRUE;
 }
 
 void dismiss_module_config_prompt() {
-    if (g_module_config_prompt_fp != NULL) {
-        fprintf(g_module_config_prompt_fp, "100\n");
-        fflush(g_module_config_prompt_fp);
-        pclose(g_module_config_prompt_fp);
-        g_module_config_prompt_fp = NULL;
+    if (g_config_prompt_open) {
+        notify_dialog("config-close", "", 100);
+        g_config_prompt_open = FALSE;
     }
 }
 
@@ -3306,23 +3599,29 @@ gint check_if_need_update() {
     return up_to_date;
 }
 
+// Abort this update attempt because the module did not say which firmware it
+// runs, and have monitor_retry_func() start another one in
+// UNREADABLE_FW_RETRY_DELAY_SEC, at most UNREADABLE_FW_RETRY_LIMIT times.
+static void schedule_unreadable_retry(gboolean is_startup, const char *what)
+{
+    if (g_unreadable_retry_count < UNREADABLE_FW_RETRY_LIMIT) {
+        g_unreadable_retry_count++;
+        g_unreadable_retry_startup = is_startup;
+        g_unreadable_retry_at = time(NULL) + UNREADABLE_FW_RETRY_DELAY_SEC;
+        PWL_LOG_ERR("%s, abort this FW update attempt; retry %d/%d in %d s",
+                    what, g_unreadable_retry_count, UNREADABLE_FW_RETRY_LIMIT, UNREADABLE_FW_RETRY_DELAY_SEC);
+    } else {
+        PWL_LOG_ERR("%s, abort this FW update attempt; gave up after %d retries",
+                    what, UNREADABLE_FW_RETRY_LIMIT);
+    }
+}
+
 int start_update_process(gboolean is_startup, gboolean efs_recovery_mode) {
     PWL_LOG_DEBUG("start_update_process");
 
-    // Init dialog env
-    get_env_variable(env_variable, env_variable_length);
-    if (DEBUG) PWL_LOG_DEBUG("%s", set_env_variable);
-
     // Init module configuration prompt
     strcpy(g_module_config_prompt_status, "<span font='13'>Module configuration ...\\n\\n</span><span foreground='red' font='16'>Do not shut down or restart</span>");
-    sprintf(g_module_config_prompt_command,
-            "%szenity --progress --text=\"%s\" --percentage=%d --auto-close --no-cancel --width=600 --title=\"%s\"",
-            set_env_variable, g_module_config_prompt_status, 50, "Module configuration");
-
-    if (g_module_config_prompt_fp != NULL) {
-        pclose(g_module_config_prompt_fp);
-        g_module_config_prompt_fp = NULL;
-    }
+    dismiss_module_config_prompt();
 
     // Init esim profile status
     if (esim_profile_remove_status_init() == 0) {
@@ -3359,28 +3658,33 @@ int start_update_process(gboolean is_startup, gboolean efs_recovery_mode) {
     g_progress_percent = 0;
     g_is_get_fw_ver = FALSE;
 
-    // Check AP version before download, TEMP
+    // Check AP version before download. This used to ask forever: a module
+    // whose AT channel is down (power low after a cold boot, WCL 2026-10-13)
+    // kept fwupdate here all night with only debug lines in the log. Give up
+    // after AP_VER_READ_LIMIT tries and leave it to the 30 s retry, so a module
+    // that is merely slow still gets its update.
+    int ap_ver_tries = 0;
     while (!g_is_get_fw_ver)
     {
+        if (ap_ver_tries >= AP_VER_READ_LIMIT) {
+            schedule_unreadable_retry(is_startup, "Cannot read the AP version");
+            return -1;
+        }
+        ap_ver_tries++;
         send_message_queue(PWL_CID_UPDATE_FW_VER);
         sleep(1);
         get_current_fw_version();
-        PWL_LOG_DEBUG("get fw ver not ready! Retry after 5 sec");
+        if (g_is_get_fw_ver)
+            break;
+        PWL_LOG_DEBUG("get fw ver not ready! Retry after 5 sec (%d/%d)", ap_ver_tries, AP_VER_READ_LIMIT);
         sleep(5);
     }
     // Check End
 
     // Init modem update progress prompt
     strcpy(g_progress_status, "<span font='13'>Downloading ...\\n\\n</span><span foreground='red' font='16'>Do not shut down or restart</span>");
-    sprintf(g_progress_command,
-            "%szenity --progress --text=\"%s\" --percentage=%d --auto-close --no-cancel --width=600 --title=\"%s\"",
-            set_env_variable, g_progress_status, 1, "Modem Update");
-
-    if (g_progress_fp != NULL) {
-        pclose(g_progress_fp);
-        g_progress_fp = NULL;
-    }
-    if ((detect_gpu_status() != -1) && !is_startup) g_progress_fp = popen(g_progress_command,"w");
+    progress_dialog_close(NULL);
+    if ((detect_gpu_status() != -1) && !is_startup) progress_dialog_open();
 
     if (!is_startup) update_progress_dialog(2, "Start update process...", NULL);
     PWL_LOG_INFO("Start update Process...");
@@ -3411,20 +3715,10 @@ int start_update_process(gboolean is_startup, gboolean efs_recovery_mode) {
             // rebooted while the image was being written leaves the module
             // on its old firmware, so without this it stayed there until
             // the next boot (WCL, 2026-10-12).
-            if (g_unreadable_retry_count < UNREADABLE_FW_RETRY_LIMIT) {
-                g_unreadable_retry_count++;
-                g_unreadable_retry_startup = is_startup;
-                g_unreadable_retry_at = time(NULL) + UNREADABLE_FW_RETRY_DELAY_SEC;
-                PWL_LOG_ERR("Cannot read module fw version, abort this FW update attempt; retry %d/%d in %d s",
-                            g_unreadable_retry_count, UNREADABLE_FW_RETRY_LIMIT, UNREADABLE_FW_RETRY_DELAY_SEC);
-            } else {
-                PWL_LOG_ERR("Cannot read module fw version, abort this FW update attempt; gave up after %d retries",
-                            UNREADABLE_FW_RETRY_LIMIT);
-            }
+            schedule_unreadable_retry(is_startup, "Cannot read module fw version");
             close_progress_msg_box(CLOSE_TYPE_RETRY);
             return -1;
         }
-        g_unreadable_retry_count = 0;
         if ((iot_fw == PWL_IOT_YES) != iot_ssid) {
             PWL_LOG_ERR("SSID & FW not match, abort FW update");
             close_progress_msg_box(CLOSE_TYPE_ERROR);
@@ -3438,19 +3732,29 @@ int start_update_process(gboolean is_startup, gboolean efs_recovery_mode) {
             PWL_LOG_ERR("timed out or error for jpp config, continue...");
         }
 
-        // Get current fw version
+        // Get current fw version. This read and the OEM PRI one below are
+        // three tries of 5 s each. When the module's AT service is slow to
+        // answer (madpt reopens the MBIM device on every timeout, 10 s a
+        // command: 2026-10-28, after a ModemManager crash) the request is
+        // still queued in madpt when fwupdate gives up. That is the same
+        // "not readable yet" as the AP version above, so it gets the same
+        // 30 s retry; until 2026-10-29 it ended the update for good, and
+        // the module stayed on its old firmware until the next boot.
         if (get_current_fw_version() != 0) {
-            PWL_LOG_ERR("Get current FW version error!");
-            close_progress_msg_box(CLOSE_TYPE_ERROR);
+            schedule_unreadable_retry(is_startup, "Cannot read the current fw version");
+            close_progress_msg_box(CLOSE_TYPE_RETRY);
             return -1;
         }
 
         // Get OEM PRI version
         if (!get_oem_pri_version()) {
-            PWL_LOG_ERR("Get oem pri version error!");
-            close_progress_msg_box(CLOSE_TYPE_ERROR);
+            schedule_unreadable_retry(is_startup, "Cannot read the OEM PRI version");
+            close_progress_msg_box(CLOSE_TYPE_RETRY);
             return -1;
         }
+        // Every version the decision needs was read: this attempt counts,
+        // so the unreadable-retry budget starts over here, not earlier.
+        g_unreadable_retry_count = 0;
 
         // Prepare update images to a list
         g_has_update_include_fw_img = FALSE;
@@ -3493,7 +3797,7 @@ int start_update_process(gboolean is_startup, gboolean efs_recovery_mode) {
 
         // === Compare main fw version ===
         if (!is_startup) update_progress_dialog(2, "Compare fw image version", NULL);
-        if ((detect_gpu_status() != -1) && is_startup) g_progress_fp = popen(g_progress_command, "w");
+        if ((detect_gpu_status() != -1) && is_startup) progress_dialog_open();
         gboolean up_to_date = FALSE;
         up_to_date = check_if_need_update();
 
@@ -3504,10 +3808,7 @@ int start_update_process(gboolean is_startup, gboolean efs_recovery_mode) {
                 g_usleep(1000 * 1000 * 3);
                 update_progress_dialog(100, "Finish update.", "#Modem firmware is up to date\\n\\n\n");
             }
-            if (g_progress_fp != NULL) {
-                pclose(g_progress_fp);
-                g_progress_fp = NULL;
-            }
+            progress_dialog_close("#Modem firmware is up to date\\n\\n\n");
             return -1;
         } else {
             // Check eSIM profile Testprofile_Deletion_Done here
@@ -3533,7 +3834,9 @@ int start_update_process(gboolean is_startup, gboolean efs_recovery_mode) {
         ret = DOWNLOAD_PARAMETER_PARSING_FAILED;
     } else {
         // === Start Download process ===
+        mm_hold_off_before_flash();
         ret = download_process(&fdtl_data[0], efs_recovery_mode);
+        mm_release_module();   // no-op when post_flash_handback() already did it
     }
 
     if (efs_recovery_mode) {
@@ -3559,10 +3862,7 @@ int start_update_process(gboolean is_startup, gboolean efs_recovery_mode) {
             update_progress_dialog(1, "Reset", "#Modem download error, will automatically retry later\\n\\n\n");
             g_usleep(1000*1000*3);
             update_progress_dialog(1, "Reset", "#Modem download error, will automatically retry later\\n\\n\n");
-            if (g_progress_fp != NULL) {
-                pclose(g_progress_fp);
-                g_progress_fp = NULL;
-            }
+            progress_dialog_close("#Modem download error, will automatically retry later\\n\\n\n");
         }
         if (gpio_reset) {
             set_fw_update_status_value(NEED_RETRY_FW_UPDATE, 1);
@@ -3604,12 +3904,12 @@ gboolean gdbus_init(void) {
                                                &p_proxy_error);
             if (0 == gp_proxy) {
                 PWL_LOG_ERR("gdbus_init: Failed to create proxy. Reason: %s.", p_proxy_error->message);
-                g_error_free(p_proxy_error);
+                g_clear_error(&p_proxy_error);   /* NULL it: the loop retries with the same pointer */
                 b_ret = FALSE;
             }
         } else {
             PWL_LOG_ERR("gdbus_init: Failed to connect to dbus. Reason: %s.", p_conn_error->message);
-            g_error_free(p_conn_error);
+            g_clear_error(&p_conn_error);
             b_ret = FALSE;
         }
         sleep(1);
@@ -3623,16 +3923,25 @@ gboolean gdbus_init(void) {
 }
 
 gboolean dbus_service_is_ready(void) {
+    // Ask the bus driver, not the proxy. The proxy's cached owner comes
+    // from NameOwnerChanged, which GDBus delivers through the main loop,
+    // and the loop is not running yet here (it starts after this wait):
+    // a proxy made before core owned the name stayed at NULL for ever
+    // (pref and fwupdate after a reboot, test-9, 2026-10-21). The proxy
+    // catches up as soon as the loop runs, before any signal from core.
     gchar *owner_name = NULL;
-    owner_name = g_dbus_proxy_get_name_owner((GDBusProxy*)gp_proxy);
+    owner_name = pwl_dbus_name_owner(g_dbus_proxy_get_connection((GDBusProxy*)gp_proxy), PWL_GDBUS_NAME);
     if(NULL != owner_name) {
         PWL_LOG_DEBUG("Owner Name: %s", owner_name);
         g_free(owner_name);
         return TRUE;
     } else {
         PWL_LOG_ERR("Owner Name is NULL.");
+        // Only wait: the handlers registered in gdbus_init() get core's
+        // signals once it owns the name. Running gdbus_init() again here
+        // made a second proxy with a second set of handlers, so every
+        // signal was handled twice.
         sleep(1);
-        gdbus_init();
         return FALSE;
     }
 }
@@ -3753,8 +4062,8 @@ void signal_callback_notice_module_recovery_finish(int type) {
             // Check if need cxp reboot
             if (g_need_cxp_reboot) {
                 g_need_cxp_reboot = FALSE;
-                if (DEBUG) PWL_LOG_DEBUG("[CXP] Do reboot");
-                switch_t7xx_mode(MODE_HW_RESET);
+                PWL_LOG_INFO("[CXP] the SIM changed to or from a CXP carrier: restarting the module");
+                do_cxp_reboot();
             }
         } else {
             PWL_LOG_DEBUG("Another update processing on going, ignore.");
@@ -3834,6 +4143,14 @@ int unzip_flz(char *flz_file, char *unzip_folder) {
         PWL_LOG_DEBUG("ret =%d", ret);
 
         fclose(zip_file);
+        // unzip's exit status was ignored here, so a corrupt package was
+        // never reported: the check went on and died later at the missing
+        // scatter.xml (ZM16, 2026-10-27). The USB extract_update_files()
+        // always checked it.
+        if (ret != 0) {
+            PWL_LOG_ERR("unzip %s failed (ret %d)", flz_file, ret);
+            return RET_FAILED;
+        }
         return RET_OK;
     }
     PWL_LOG_DEBUG("zip_file = NULL");
@@ -3865,29 +4182,95 @@ xmlXPathObjectPtr get_node_set(xmlDocPtr doc, xmlChar *xpath) {
     return result;
 }
 
+// Only plain file names (optionally with fnmatch wildcards) may come out of
+// the package XML; anything else - path separators, shell metacharacters,
+// dot-files, over-long names - is rejected before touching the filesystem.
+static gboolean is_safe_image_name(const char *name) {
+    const char *p;
+    if (name == NULL || name[0] == '\0' || name[0] == '.' ||
+        strlen(name) >= MAX_IMG_FILE_NAME_LEN)
+        return FALSE;
+    for (p = name; *p != '\0'; p++) {
+        if (!(isalnum((unsigned char) *p) || *p == '.' || *p == '_' ||
+              *p == '-' || *p == '*' || *p == '?'))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+// image_path must hold at least MAX_IMG_FILE_NAME_LEN bytes.
+static int search_image_file(const char *dir_path, const char *image_file_name,
+                             char *image_path, int depth) {
+    DIR *dir;
+    struct dirent *entry;
+    struct stat st;
+    char child[MAX_IMG_FILE_NAME_LEN * 2];
+
+    if (depth > 8)
+        return RET_FAILED;
+    dir = opendir(dir_path);
+    if (dir == NULL)
+        return RET_FAILED;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+            continue;
+        if (snprintf(child, sizeof(child), "%s/%s", dir_path,
+                     entry->d_name) >= (int) sizeof(child))
+            continue;
+        if (lstat(child, &st) != 0)
+            continue;
+        if (S_ISREG(st.st_mode) &&
+            fnmatch(image_file_name, entry->d_name, 0) == 0) {
+            if (strlen(child) < MAX_IMG_FILE_NAME_LEN) {
+                strcpy(image_path, child);
+                closedir(dir);
+                return RET_OK;
+            }
+        } else if (S_ISDIR(st.st_mode)) {
+            if (search_image_file(child, image_file_name, image_path,
+                                  depth + 1) == RET_OK) {
+                closedir(dir);
+                return RET_OK;
+            }
+        }
+    }
+    closedir(dir);
+    return RET_FAILED;
+}
+
 int find_image_file_path(char *image_file_name, char *find_prefix, char *image_path) {
-    FILE *fp;
-    char find_command[MAX_IMG_FILE_NAME_LEN] = {0};
-    sprintf(find_command, "find %s -name %s", find_prefix, image_file_name);
+    // No shell involved (report F5): the XML-derived name is validated, the
+    // prefix is expanded with glob(3) and names are matched with fnmatch(3).
+    glob_t gl;
+    size_t i;
+    struct stat st;
+    const char *base;
+    int ret = RET_FAILED;
 
-    // PWL_LOG_DEBUG("%s", find_command);
-
-    fp = popen(find_command, "r");
-    if (fp == NULL) {
-        PWL_LOG_ERR("find image path error!");
+    if (!is_safe_image_name(image_file_name)) {
+        PWL_LOG_ERR("Reject unsafe image file name from package XML!");
         return RET_FAILED;
     }
-    char buffer[MAX_IMG_FILE_NAME_LEN] = {0};
-    char *ret = fgets(buffer, sizeof(buffer), fp);
-    pclose(fp);
-
-    buffer[strcspn(buffer, "\n")] = 0;
-
-    if (strlen(buffer) <= 0)
+    if (glob(find_prefix, GLOB_NOSORT, NULL, &gl) != 0)
         return RET_FAILED;
-
-    strncpy(image_path, buffer, strlen(buffer));
-    return RET_OK;
+    for (i = 0; i < gl.gl_pathc && ret != RET_OK; i++) {
+        if (stat(gl.gl_pathv[i], &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            ret = search_image_file(gl.gl_pathv[i], image_file_name,
+                                    image_path, 0);
+        } else if (S_ISREG(st.st_mode)) {
+            base = strrchr(gl.gl_pathv[i], '/');
+            base = (base != NULL) ? base + 1 : gl.gl_pathv[i];
+            if (fnmatch(image_file_name, base, 0) == 0 &&
+                strlen(gl.gl_pathv[i]) < MAX_IMG_FILE_NAME_LEN) {
+                strcpy(image_path, gl.gl_pathv[i]);
+                ret = RET_OK;
+            }
+        }
+    }
+    globfree(&gl);
+    return ret;
 }
 
 int find_fw_download_image(char *subsysid, char *carrier_id, char *version) {
@@ -4020,7 +4403,7 @@ int find_fw_download_image(char *subsysid, char *carrier_id, char *version) {
 
             memset(temp_find_prefix, 0, sizeof(temp_find_prefix));
             xmlChar *file_node = xmlGetProp(nodeset_ap_firmware->nodeTab[0], "File");
-            sprintf(temp_find_prefix, "%s/%s*", UNZIP_FOLDER_FW, file_node);
+            snprintf(temp_find_prefix, sizeof(temp_find_prefix), "%s/%s*", UNZIP_FOLDER_FW, file_node);
             xmlFree(file_node);
 
             for (temp_node = nodeset_ap_firmware->nodeTab[0]->children; temp_node; temp_node = temp_node->next) {
@@ -4041,7 +4424,7 @@ int find_fw_download_image(char *subsysid, char *carrier_id, char *version) {
                             memset(temp_checksum_value, 0, sizeof(temp_checksum_value));
                             tmp_node = xmlGetProp(temp_node, "checksum");
                             if (tmp_node) {
-                                strcpy(temp_checksum_value, tmp_node);
+                                snprintf(temp_checksum_value, sizeof(temp_checksum_value), "%s", tmp_node);
                                 xmlFree(tmp_node);
                             }
                             if (strlen(temp_checksum_value) > 0) {
@@ -4101,7 +4484,7 @@ int find_fw_download_image(char *subsysid, char *carrier_id, char *version) {
 
             memset(temp_find_prefix, 0, sizeof(temp_find_prefix));
             xmlChar *file_node = xmlGetProp(nodeset_md_firmware->nodeTab[0], "File");
-            sprintf(temp_find_prefix, "%s/%s*", UNZIP_FOLDER_FW, file_node);
+            snprintf(temp_find_prefix, sizeof(temp_find_prefix), "%s/%s*", UNZIP_FOLDER_FW, file_node);
             xmlFree(file_node);
 
             for (temp_node = nodeset_md_firmware->nodeTab[0]->children; temp_node; temp_node = temp_node->next) {
@@ -4120,7 +4503,7 @@ int find_fw_download_image(char *subsysid, char *carrier_id, char *version) {
                             memset(temp_checksum_value, 0, sizeof(temp_checksum_value));
                             tmp_node = xmlGetProp(temp_node, "checksum");
                             if (tmp_node) {
-                                strcpy(temp_checksum_value, tmp_node);
+                                snprintf(temp_checksum_value, sizeof(temp_checksum_value), "%s", tmp_node);
                                 xmlFree(tmp_node);
                             }
                             if (strlen(temp_checksum_value) > 0) {
@@ -4190,7 +4573,7 @@ int find_fw_download_image(char *subsysid, char *carrier_id, char *version) {
 
             memset(temp_find_prefix, 0, sizeof(temp_find_prefix));
             xmlChar *file_node = xmlGetProp(nodeset_ap_firmware->nodeTab[0], "File");
-            sprintf(temp_find_prefix, "%s/%s*", UNZIP_FOLDER_FW, file_node);
+            snprintf(temp_find_prefix, sizeof(temp_find_prefix), "%s/%s*", UNZIP_FOLDER_FW, file_node);
             xmlFree(file_node);
 
             for (temp_node = nodeset_ap_firmware->nodeTab[0]->children; temp_node; temp_node = temp_node->next) {
@@ -4211,7 +4594,7 @@ int find_fw_download_image(char *subsysid, char *carrier_id, char *version) {
                             memset(temp_checksum_value, 0, sizeof(temp_checksum_value));
                             tmp_node = xmlGetProp(temp_node, "checksum");
                             if (tmp_node) {
-                                strcpy(temp_checksum_value, tmp_node);
+                                snprintf(temp_checksum_value, sizeof(temp_checksum_value), "%s", tmp_node);
                                 xmlFree(tmp_node);
                             }
                             if (strlen(temp_checksum_value) > 0) {
@@ -4252,7 +4635,7 @@ int find_fw_download_image(char *subsysid, char *carrier_id, char *version) {
 
             memset(temp_find_prefix, 0, sizeof(temp_find_prefix));
             xmlChar *file_node = xmlGetProp(nodeset_md_firmware->nodeTab[0], "File");
-            sprintf(temp_find_prefix, "%s/%s*", UNZIP_FOLDER_FW, file_node);
+            snprintf(temp_find_prefix, sizeof(temp_find_prefix), "%s/%s*", UNZIP_FOLDER_FW, file_node);
             xmlFree(file_node);
 
             for (temp_node = nodeset_md_firmware->nodeTab[0]->children; temp_node; temp_node = temp_node->next) {
@@ -4271,7 +4654,7 @@ int find_fw_download_image(char *subsysid, char *carrier_id, char *version) {
                             memset(temp_checksum_value, 0, sizeof(temp_checksum_value));
                             tmp_node = xmlGetProp(temp_node, "checksum");
                             if (tmp_node) {
-                                strcpy(temp_checksum_value, tmp_node);
+                                snprintf(temp_checksum_value, sizeof(temp_checksum_value), "%s", tmp_node);
                                 xmlFree(tmp_node);
                             }
                             if (strlen(temp_checksum_value) > 0) {
@@ -4320,7 +4703,7 @@ int find_fw_download_image(char *subsysid, char *carrier_id, char *version) {
                     memset(temp_checksum_value, 0, sizeof(temp_checksum_value));
                     tmp_node = xmlGetProp(temp_node, "checksum");
                     if (tmp_node) {
-                        strcpy(temp_checksum_value, tmp_node);
+                        snprintf(temp_checksum_value, sizeof(temp_checksum_value), "%s", tmp_node);
                         xmlFree(tmp_node);
                     }
                     if (strlen(temp_checksum_value) > 0) {
@@ -4374,7 +4757,7 @@ int find_fw_download_image(char *subsysid, char *carrier_id, char *version) {
                     memset(temp_checksum_value, 0, sizeof(temp_checksum_value));
                     tmp_node = xmlGetProp(temp_node, "checksum");
                     if (tmp_node) {
-                        strcpy(temp_checksum_value, tmp_node);
+                        snprintf(temp_checksum_value, sizeof(temp_checksum_value), "%s", tmp_node);
                         xmlFree(tmp_node);
                     }
                     if (strlen(temp_checksum_value) > 0) {
@@ -4442,6 +4825,12 @@ int find_device_image(char *sku_id) {
     }
 
     xpath_sku_id_obj = get_node_set(doc, xpath_sku_id);
+    // NULL when the file has no UniqueSkuID: give up instead of crashing.
+    if (xpath_sku_id_obj == NULL) {
+        PWL_LOG_ERR("[DPV] No UniqueSkuID in %s, abort!", xml_file);
+        xmlFreeDoc(doc);
+        return RET_FAILED;
+    }
     // PWL_LOG_DEBUG("xpath_sku_id_obj: %s", xpath_sku_id_obj->nodesetval->nodeTab[0]->name);
     nodeset_sku_id = xpath_sku_id_obj->nodesetval;
     // nodeset_ap_firmware->nodeTab[0]->children
@@ -4461,18 +4850,24 @@ int find_device_image(char *sku_id) {
                 xmlChar *dev_node = xmlGetProp(temp_node, "DevID");
                 xmlChar *esim_node = xmlGetProp(temp_node, "Esim");
 
+                if (dev_node == NULL) {
+                    PWL_LOG_ERR("[DPV] ProductID %s has no DevID, SKIP", prod_id);
+                    xmlFree(esim_node);
+                    continue;
+                }
+
                 PWL_LOG_DEBUG("[DPV] ESIM: %s, g_esim_enable: %d", esim_node, g_esim_enable);
 
                 if (esim_node == NULL) {
                     PWL_LOG_INFO("[DPV] Can't get esim tag from xml, set as default enable");
-                    sprintf(image_name, "%s.img", dev_node);
+                    snprintf(image_name, sizeof(image_name), "%s.img", dev_node);
                     find_image_file_path(image_name, UNZIP_FOLDER_DVP, image_path);
                     xmlFree(dev_node);
                     break;
                 }
 
                 if (g_esim_enable == TRUE && strcmp(esim_node, "Enable") == 0) {
-                    sprintf(image_name, "%s.img", dev_node);
+                    snprintf(image_name, sizeof(image_name), "%s.img", dev_node);
                     find_image_file_path(image_name, UNZIP_FOLDER_DVP, image_path);
                     PWL_LOG_DEBUG("DPV image: %s", image_path);
                     xmlFree(dev_node);
@@ -4485,7 +4880,7 @@ int find_device_image(char *sku_id) {
                     PWL_LOG_DEBUG("[DPV] ProductID match but Esim is Enable, SKIP");
                     continue;
                 } else if (g_esim_enable == FALSE && strcmp(esim_node, "Disable") == 0) {
-                    sprintf(image_name, "%s.img", dev_node);
+                    snprintf(image_name, sizeof(image_name), "%s.img", dev_node);
                     find_image_file_path(image_name, UNZIP_FOLDER_DVP, image_path);
                     PWL_LOG_DEBUG("DPV image: %s", image_path);
                     xmlFree(dev_node);
@@ -4660,8 +5055,8 @@ int generate_download_table(char *xml_file) {
 int check_image_downlaod_table() {
     // Check if the image file name in flasth table can find in scatter.xml
     FILE *fp = NULL;
-    char temp_string[MAX_IMG_FILE_NAME_LEN] = {0};
-    char temp_list[MAX_DONWLOAD_IMAGES][MAX_IMG_FILE_NAME_LEN];
+    char temp_string[MAX_FLASH_TABLE_LINE_LEN] = {0};
+    char temp_list[MAX_DONWLOAD_IMAGES][MAX_FLASH_TABLE_LINE_LEN];
     int count = 0;
     bool is_find = false;
     g_need_update = false;
@@ -4672,7 +5067,21 @@ int check_image_downlaod_table() {
         return RET_FAILED;
     }
 
-    while(fscanf(fp, "%s", temp_string) == 1) {
+    // One line per entry, and fgets bounds itself. fscanf("%s") had no
+    // width, so a line longer than the buffer overran it, and the entry
+    // count was not bounded either.
+    while (fgets(temp_string, sizeof(temp_string), fp) != NULL) {
+        temp_string[strcspn(temp_string, "\r\n")] = 0;
+        if (temp_string[0] == '\0')
+            continue;
+
+        if (count >= MAX_DONWLOAD_IMAGES) {
+            PWL_LOG_ERR("Flash table has more than %d entries, check failed!",
+                        MAX_DONWLOAD_IMAGES);
+            fclose(fp);
+            return RET_FAILED;
+        }
+
         if (!strstr(temp_string, "SKIP_")) {
             g_need_update = true;
         }
@@ -4705,7 +5114,7 @@ int check_image_downlaod_table() {
 
 int parse_download_table_and_flash() {
     FILE *fp = NULL;
-    char download_string[MAX_COMMAND_LEN] = {0};
+    char download_string[MAX_FLASH_TABLE_LINE_LEN] = {0};
     char partition[MAX_IMG_FILE_NAME_LEN] = {0};
     char image[MAX_IMG_FILE_NAME_LEN] = {0};
     char checksum[MAX_CHECKSUM_LEN] = {0};
@@ -4718,7 +5127,12 @@ int parse_download_table_and_flash() {
         return RET_FAILED;
     }
 
-    while(fscanf(fp, "%s", download_string) == 1) {
+    // Same file, same reason as check_image_downlaod_table(): bounded reads.
+    while (fgets(download_string, sizeof(download_string), fp) != NULL) {
+        download_string[strcspn(download_string, "\r\n")] = 0;
+        if (download_string[0] == '\0')
+            continue;
+
         index = 0;
         memset(partition, 0, sizeof(partition));
         memset(image, 0, sizeof(image));
@@ -4729,14 +5143,15 @@ int parse_download_table_and_flash() {
             p = strtok(NULL, "|");
             if (p != NULL) {
                 index++;
+                // Bounded: the line buffer is now larger than these.
                 if (index == INDEX_PARTITION) {
-                    strcpy(partition, p);
+                    snprintf(partition, sizeof(partition), "%s", p);
                 } else if (index == INDEX_IMAGE) {
-                    strcpy(image, p);
+                    snprintf(image, sizeof(image), "%s", p);
                     if (!CHECK_CHECKSUM)
                         break;
                 } else if (index == INDEX_CHECKSUM) {
-                    strcpy(checksum, p);
+                    snprintf(checksum, sizeof(checksum), "%s", p);
                     checksum[strcspn(checksum, "\n")] = 0;
                 }
             }
@@ -5060,6 +5475,139 @@ int flash_image(char *partition, char *image_file, char *checksum) {
     return RET_OK;
 }
 
+// --- CXP reboot -----------------------------------------------------------
+// After the SIM changes to or from a CXP carrier the module must restart.
+// How depends on the platform and the kernel:
+//  - no ACPI MRST: a "reset" write stops the module and nothing brings it
+//    back -> skip the CXP reboot;
+//  - MRST, kernel 6.12 or newer: the driver resets the module and re-probes
+//    it on its own (kernel commit d785ed945de6), ready in about 25 s. A PCI
+//    remove/rescan on top takes the module away again -> reset only;
+//  - MRST, older kernel: the write does not re-probe (6.11 stays in
+//    "reset") -> the old path: reset, 5 s, remove, 5 s, rescan
+//    (switch_t7xx_mode(), unchanged).
+// Only the CXP reboot comes here; the flash paths still call
+// switch_t7xx_mode() directly.
+
+// t7xx_mode of the module in DEV (its PCI directory) into MODE.
+static int cxp_read_mode(const char *dev, char *mode, size_t len) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", dev, T7XX_MODE);
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL) {
+        mode[0] = '\0';
+        return RET_FAILED;
+    }
+    if (fgets(mode, len, fp) == NULL)
+        mode[0] = '\0';
+    fclose(fp);
+    mode[strcspn(mode, "\n")] = 0;
+    return RET_OK;
+}
+
+// Kernel 6.12 or newer: write "reset" and wait for "ready". If it never
+// comes, do not remove/rescan: the module itself failed to restart, and a
+// re-probe would only hide that.
+static int cxp_reset_only(void) {
+    const int ready_wait = 60;
+    char dev[PATH_MAX] = {0};
+    char mode[32] = {0};
+
+    if (!pwl_pcie_module_dir(dev, sizeof(dev))) {
+        PWL_LOG_ERR("[CXP] no t7xx module on the PCI bus, no reset");
+        return RET_FAILED;
+    }
+    if (cxp_read_mode(dev, mode, sizeof(mode)) != RET_OK)
+        g_strlcpy(mode, "<unreadable>", sizeof(mode));
+    PWL_LOG_INFO("[CXP] t7xx_mode before the reset: %s", mode);
+
+    char path[PATH_MAX + 16];
+    snprintf(path, sizeof(path), "%s/%s", dev, T7XX_MODE);
+    FILE *fp = fopen(path, "w");
+    if (fp == NULL) {
+        PWL_LOG_ERR("[CXP] cannot open %s: %s", path, strerror(errno));
+        return RET_FAILED;
+    }
+    // sysfs reports a refused write when the buffer is flushed, so
+    // fclose() is checked too, and always called
+    int werr = (fputs(MODE_HW_RESET, fp) == EOF) ? errno : 0;
+    if (fclose(fp) != 0 && werr == 0)
+        werr = errno;
+    if (werr != 0) {
+        PWL_LOG_ERR("[CXP] writing reset to %s failed: %s", path, strerror(werr));
+        return RET_FAILED;
+    }
+
+    // Right after the write t7xx_mode can still read "ready": count it only
+    // after the module has been seen in another mode. A failed read proves
+    // nothing either way, so it does not count as leaving.
+    gboolean left_ready = FALSE;
+    int read_failures = 0;
+    sleep(5);
+    for (int i = 1; i <= ready_wait; i++) {
+        memset(mode, 0, sizeof(mode));
+        if (cxp_read_mode(dev, mode, sizeof(mode)) != RET_OK || mode[0] == '\0') {
+            read_failures++;
+            if (DEBUG) PWL_LOG_DEBUG("[CXP] count: %d, t7xx_mode: <read failed>", i);
+        } else {
+            if (DEBUG) PWL_LOG_DEBUG("[CXP] count: %d, t7xx_mode: %s", i, mode);
+            if (strcmp(mode, "ready") != 0) {
+                left_ready = TRUE;
+            } else if (left_ready) {
+                PWL_LOG_INFO("[CXP] module ready %d s after the reset", i + 5);
+                return RET_OK;
+            }
+        }
+        sleep(1);
+    }
+    PWL_LOG_ERR("[CXP] module not ready %d s after the reset (t7xx_mode %s%s, %d failed reads); no PCI remove/rescan",
+                ready_wait + 5, mode[0] ? mode : "<unreadable>",
+                left_ready ? "" : ", never seen leaving ready", read_failures);
+    return RET_FAILED;
+}
+
+// While the module restarts, its ports go away and come back. ModemManager
+// 1.25.95 has aborted on that (assertion in mm-base-manager.c, twice, both
+// on the first reset after it started); held off the module it does not
+// probe the ports again until we let go. TRUE when this call took the
+// hold, so the caller has to release it. An inhibit already held (a flash
+// in progress) is left alone.
+static gboolean mm_hold_off_for_cxp(void) {
+    if (g_mm_inhibited_uid[0] != 0 || g_mm_stopped_for_flash)
+        return FALSE;
+    return mm_inhibit_module(CXP_MM_INHIBIT_WAIT_SEC, "for the CXP reboot");
+}
+
+void do_cxp_reboot(void) {
+    struct utsname u;
+    char why[PATH_MAX + 400];
+    const char *release = (uname(&u) == 0) ? u.release : "?";
+    if (!pwl_pcie_module_has_mrst(why, sizeof(why))) {
+        PWL_LOG_INFO("[CXP] MRST: no (%s), kernel %s: skip the CXP reboot", why, release);
+        return;
+    }
+    gboolean mm_held = mm_hold_off_for_cxp();
+    if (!pwl_kernel_release_at_least(release, 6, 12)) {
+        PWL_LOG_INFO("[CXP] MRST: yes, kernel %s: reset + PCI remove/rescan", release);
+        int rc = switch_t7xx_mode(MODE_HW_RESET);
+        // switch_t7xx_mode() reports success even when the module is not
+        // ready after the rescan; say where it ended up.
+        char dev[PATH_MAX] = {0}, mode[32] = {0};
+        pwl_pcie_module_dir(dev, sizeof(dev));
+        if (cxp_read_mode(dev, mode, sizeof(mode)) != RET_OK || mode[0] == '\0')
+            g_strlcpy(mode, "<unreadable>", sizeof(mode));
+        if (rc == RET_OK && strcmp(mode, "ready") == 0)
+            PWL_LOG_INFO("[CXP] module ready after the PCI remove/rescan");
+        else
+            PWL_LOG_ERR("[CXP] reset + PCI remove/rescan ended with rc %d, t7xx_mode %s", rc, mode);
+    } else {
+        PWL_LOG_INFO("[CXP] MRST: yes, kernel %s: reset only", release);
+        cxp_reset_only();
+    }
+    if (mm_held)
+        mm_release_module();
+}
+
 int do_remove_rescan() {
     FILE *fp;
     char command[MAX_COMMAND_LEN] = {0};
@@ -5251,6 +5799,51 @@ int switch_t7xx_mode(char *mode) {
     return RET_FAILED;
 }
 
+// Set while a machine blocked by failed flashes uses the one attempt a SIM
+// insert gives it: the count stays where it is, pass or fail.
+static gboolean g_attempt_on_sim_insert = FALSE;
+
+// FW_UPDATE_RETRY_TH + 1 failures in a row stop the automatic flashing, so
+// the same image is not flashed again and again. The count only went back
+// to 0 on a successful flash, which a blocked machine never gets to: a
+// blocked machine stayed blocked for good, SIM swaps included (ZM16,
+// 2026-10-19). Now each SIM insert (pwl_core marks it; the first card seen
+// after host boot counts too) gives one more check, which flashes only if
+// the usual version check says so. The count stays at its value whatever
+// the result; only removing the firmware (the firmware package deletes the
+// status file) clears it. Other checks (pwl_core's boot check, the module
+// coming back) stay blocked.
+static gboolean retry_allowed_after_failures(void) {
+    int sim_insert = 0;
+    get_fw_update_status_value(SIM_INSERT_PENDING, &sim_insert);
+    if (sim_insert)
+        set_fw_update_status_value(SIM_INSERT_PENDING, 0);
+
+    g_attempt_on_sim_insert = FALSE;
+    if (g_fw_update_retry_count <= FW_UPDATE_RETRY_TH)
+        return TRUE;
+    if (!sim_insert) {
+        PWL_LOG_INFO("Retry count %d, no SIM insert since the last check: stay blocked",
+                     g_fw_update_retry_count);
+        return FALSE;
+    }
+    PWL_LOG_INFO("Retry count %d, SIM inserted: one more update check, the count stays %d",
+                 g_fw_update_retry_count, g_fw_update_retry_count);
+    g_attempt_on_sim_insert = TRUE;
+    return TRUE;
+}
+
+// The check an insert gave stopped before it could decide (the carrier id
+// or the version could not be read yet, often while ModemManager probes
+// the module after the insert). Mark the insert again so the retry that
+// follows gets the check instead of staying blocked.
+static void keep_sim_insert_for_retry(void) {
+    if (!g_attempt_on_sim_insert)
+        return;
+    set_fw_update_status_value(SIM_INSERT_PENDING, 1);
+    PWL_LOG_INFO("Update check incomplete: the SIM insert's check is kept for the retry");
+}
+
 int start_update_process_pcie(gboolean is_startup, int based_type) {
     g_update_based_type = based_type;
     int esim_state = -1;
@@ -5273,7 +5866,10 @@ int start_update_process_pcie(gboolean is_startup, int based_type) {
     else
         g_esim_enable = FALSE;
 
-    if (g_fw_update_retry_count > FW_UPDATE_RETRY_TH || g_do_hw_reset_count > HW_RESET_RETRY_TH) {
+    // Cleared before the gate: a blocked machine returns below, and a stale
+    // TRUE from an earlier check would make the caller schedule retries.
+    g_fw_check_incomplete = FALSE;
+    if (g_do_hw_reset_count > HW_RESET_RETRY_TH || !retry_allowed_after_failures()) {
         PWL_LOG_ERR("Reached retry threadshold!!! stop firmware update!!! (%d,%d)", g_fw_update_retry_count, g_do_hw_reset_count);
         return RET_FAILED;
     }
@@ -5292,6 +5888,7 @@ int start_update_process_pcie(gboolean is_startup, int based_type) {
         // Same as an unreadable version: without the carrier the image
         // lookup would run against a stale id (the pre-SIM-swap one).
         g_fw_check_incomplete = TRUE;
+        keep_sim_insert_for_retry();
         return RET_FAILED;
     }
     get_cxp_reboot_flag();
@@ -5307,6 +5904,7 @@ int start_update_process_pcie(gboolean is_startup, int based_type) {
             // treating this as "up to date".
             PWL_LOG_ERR("Get current fw version error, abort!");
             g_fw_check_incomplete = TRUE;
+            keep_sim_insert_for_retry();
             return RET_FAILED;
         }
     }
@@ -5321,20 +5919,10 @@ int start_update_process_pcie(gboolean is_startup, int based_type) {
     g_is_fw_update_processing = IN_FW_UPDATE_PROCESSING;
     g_progress_percent = 0;
     g_is_get_fw_ver = FALSE;
-    get_env_variable(env_variable, env_variable_length);
-
-    if (DEBUG) PWL_LOG_DEBUG("%s", set_env_variable);
     strcpy(g_progress_status, "<span font='13'>Downloading ...\\n\\n</span><span foreground='red' font='16'>Do not shut down or restart</span>");
-    sprintf(g_progress_command,
-            "%szenity --progress --text=\"%s\" --percentage=%d --auto-close --no-cancel --width=600 --title=\"%s\"",
-            set_env_variable, g_progress_status, 1, "Modem Update");
+    progress_dialog_close(NULL);
 
-    if (g_progress_fp != NULL) {
-        pclose(g_progress_fp);
-        g_progress_fp = NULL;
-    }
-
-    if ((detect_gpu_status() != -1) && !is_startup) g_progress_fp = popen(g_progress_command,"w");
+    if ((detect_gpu_status() != -1) && !is_startup) progress_dialog_open();
 
     // if (!is_startup) update_progress_dialog(2, "Start update process...", NULL);
     PWL_LOG_INFO("Start update Process...");
@@ -5354,10 +5942,7 @@ int start_update_process_pcie(gboolean is_startup, int based_type) {
             break;
         default:
             PWL_LOG_ERR("Update type unknow, abort!");
-            if (g_progress_fp != NULL) {
-                pclose(g_progress_fp);
-                g_progress_fp = NULL;
-            }
+            progress_dialog_close(NULL);
             g_is_fw_update_processing = NOT_IN_FW_UPDATE_PROCESSING;
             return RET_FAILED;
             break;
@@ -5389,7 +5974,7 @@ int start_update_process_pcie(gboolean is_startup, int based_type) {
         return update_result;
     }
 
-    if ((detect_gpu_status() != -1) && is_startup) g_progress_fp = popen(g_progress_command, "w");
+    if ((detect_gpu_status() != -1) && is_startup) progress_dialog_open();
 
     // Switch to download mode
     update_progress_dialog(3, "Switch to download mode...", NULL);
@@ -5407,6 +5992,8 @@ int start_update_process_pcie(gboolean is_startup, int based_type) {
     update_result = RET_OK;
 
 DO_RESET:
+    if (g_need_cxp_reboot)
+        PWL_LOG_INFO("[CXP] the restart after the flash covers the CXP reboot");
     g_need_cxp_reboot = FALSE;
     PWL_LOG_DEBUG("[Notice] DO RESET, update_result: %d", update_result);
 
@@ -5447,8 +6034,11 @@ DO_RESET:
         // re-read from the file: the count never left 0 and the retry loop
         // in signal_callback_notice_module_recovery_finish() never ended
         // (ZM16, 2026-09-18). The USB path always did it this way round.
-        g_fw_update_retry_count++;
-        set_fw_update_status_value(FW_UPDATE_RETRY_COUNT, g_fw_update_retry_count);
+        // An attempt a SIM insert gave a blocked machine leaves the count.
+        if (!g_attempt_on_sim_insert) {
+            g_fw_update_retry_count++;
+            set_fw_update_status_value(FW_UPDATE_RETRY_COUNT, g_fw_update_retry_count);
+        }
         return RET_FAILED;
     } else {
         // Wait 5 sec to wait mbim port
@@ -5457,14 +6047,19 @@ DO_RESET:
         memset(port, 0, sizeof(port));
         set_disable_hwsar_mode();
         if (pwl_find_mbim_port(port, sizeof(port))) {
-            // Download process pass and find mbim port success
-            set_fw_update_status_value(FW_UPDATE_RETRY_COUNT, 0);
-            g_fw_update_retry_count = 0;
+            // Download process pass and find mbim port success. An attempt
+            // a SIM insert gave a blocked machine leaves the count.
+            if (!g_attempt_on_sim_insert) {
+                set_fw_update_status_value(FW_UPDATE_RETRY_COUNT, 0);
+                g_fw_update_retry_count = 0;
+            }
             return RET_OK;
         } else {
             // Download process pass, but can't find mbim port.
-            g_fw_update_retry_count++;
-            set_fw_update_status_value(FW_UPDATE_RETRY_COUNT, g_fw_update_retry_count);
+            if (!g_attempt_on_sim_insert) {
+                g_fw_update_retry_count++;
+                set_fw_update_status_value(FW_UPDATE_RETRY_COUNT, g_fw_update_retry_count);
+            }
             return RET_FAILED;
         }
     }
@@ -5506,6 +6101,21 @@ int check_update_data(int check_type) {
 
     int ret = RET_OK;
     int retry = 0;
+
+    // A recovery (TYPE_FLASH_FOLDER) flashes from the folders an earlier
+    // update unpacked. They can be gone: reinstalling pwl-firmware removes
+    // /opt/pwl/firmware first, and a module stuck in fastboot never gets to
+    // the version check that unpacks them. The .flz files ship with the
+    // firmware package, so unpack them and flash from there instead
+    // (ZM16 test-9, 2026-11-02).
+    if (check_type == TYPE_FLASH_FOLDER &&
+        access(UPDATE_FW_FOLDER_FILE, F_OK) != 0 &&
+        access(UPDATE_DEV_FOLDER_FILE, F_OK) != 0 &&
+        (access(UPDATE_FW_FLZ_FILE, F_OK) == 0 ||
+         access(UPDATE_DEV_FLZ_FILE, F_OK) == 0)) {
+        PWL_LOG_INFO("no unpacked flash data for the recovery, unpacking the package's flz files");
+        check_type = TYPE_FLASH_FLZ;
+    }
     while (retry < PWL_FW_UPDATE_RETRY_LIMIT) {
         ret = RET_OK;
         // Check which type udpate
@@ -5608,14 +6218,21 @@ int parse_checksum(char *checksum_file, char *key_image, char *checksum_value) {
     }
 
     xpath_file_obj = get_node_set(doc, xpath_file);
+    // NULL when the file has no <file>: give up instead of crashing.
+    if (xpath_file_obj == NULL) {
+        PWL_LOG_ERR("parse_checksum: no <file> in %s", checksum_file);
+        xmlFreeDoc(doc);
+        return ret;
+    }
     nodeset_file = xpath_file_obj->nodesetval;
 
     for (temp_node = nodeset_file->nodeTab[0]; temp_node; temp_node = temp_node->next) {
         if (temp_node->type == XML_ELEMENT_NODE) {
             xmlChar *name_node = xmlGetProp(temp_node, "name");
-            if (strstr(key_image, name_node)) {
+            // A <file> without name or checksum is skipped, not dereferenced.
+            if (name_node && strstr(key_image, name_node)) {
                 xmlChar *checksum_node = xmlGetProp(temp_node, "checksum");
-                if (strlen(checksum_node) > 0) {
+                if (checksum_node && strlen(checksum_node) > 0) {
                     strcpy(checksum_value, checksum_node);
                     ret = RET_OK;
                 } else {
@@ -5792,7 +6409,14 @@ gint set_disable_hwsar_mode() {
 gint main( int Argc, char **Argv )
 {
     PWL_LOG_INFO("start");
+    /* Drop our queue on SIGTERM (stop, restart) so nothing stays in the
+     * kernel. */
+    pwl_mq_unlink_on_term(PWL_MQ_PATH_FWUPDATE);
+
     gboolean efs_recovery_mode = FALSE;
+
+    mm_clear_stale_mask();
+    mm_inhibit_flag(FALSE);   // a flag left by an earlier fwupdate means nothing now
 
     // init cid table
     for (int i = 0; i< PWL_CID_MAX; i++) {
@@ -5804,6 +6428,7 @@ gint main( int Argc, char **Argv )
         PWL_LOG_INFO("Unsupported device.");
         return 0;
     }    
+    pwl_mm_wait_settled(PWL_MM_SETTLE_WAIT_SEC);   // let ModemManager initialize the module first
 
     pwl_discard_old_messages(PWL_MQ_PATH_FWUPDATE);
 
