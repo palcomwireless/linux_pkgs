@@ -52,8 +52,9 @@ static void at_command_query_cb(MbimDevice *dev, GAsyncResult *res, gpointer use
         if (cb) cb((unsigned char *)command_resp);
 
     } else {
-        PWL_LOG_ERR("Couldn't query at command services, error: %s", error->message);
-        guint8 *error_resp = "QUERY ERROR";
+        PWL_LOG_ERR("Couldn't query at command services, error: %s",
+                    error ? error->message : "unknown");
+        guint8 *error_resp = (guint8 *)"QUERY ERROR";
         if (cb) cb(error_resp);
     }
 }
@@ -78,8 +79,9 @@ static void at_tunnel_query_cb(MbimDevice *dev, GAsyncResult *res, gpointer user
         if (cb) cb((unsigned char *)command_resp);
 
     } else {
-        PWL_LOG_ERR("Couldn't set at tunnel services, error: %s", error->message);
-        guint8 *error_resp = "QUERY ERROR";
+        PWL_LOG_ERR("Couldn't set at tunnel services, error: %s",
+                    error ? error->message : "unknown");
+        guint8 *error_resp = (guint8 *)"QUERY ERROR";
         if (cb) cb(error_resp);
     }
 }
