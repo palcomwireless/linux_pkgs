@@ -36,9 +36,8 @@
 #define __PWL_FWUPDATE_H__
 
 // #include <glib.h>
-#include <libxml/parser.h>
-#include <libxml/xpath.h>
-#include <libxml/tree.h>
+// The libxml2 subset used here, on GLib's GMarkup (no libxml2 dependency)
+#include "pwl_xml.h"
 
 #include "log.h"
 #include "CoreGdbusGenerated.h"
@@ -73,6 +72,11 @@
 #define FASTBOOT_CMD_TIMEOUT_SEC    10
 #define MAX_DONWLOAD_IMAGES         50
 #define MAX_IMG_FILE_NAME_LEN       128
+// A whole flash table line: "Flash|<partition>|<image path>|<checksum>|".
+// Kept separate from the image path above: reading a line into a buffer
+// sized for a path is what let the table fail to match itself on the 4.8.x
+// line (24f58dc).
+#define MAX_FLASH_TABLE_LINE_LEN    512
 #define MAX_COMMAND_LEN             256
 #define MAX_CHECKSUM_LEN            16
 #define INDEX_PARTITION             1
@@ -181,6 +185,7 @@ int start_update_process_pcie(gboolean is_startup, int base_type);
 int query_t7xx_mode(char *mode);
 int find_fastboot_port(char *fastboot_port);
 int switch_t7xx_mode(char *mode);
+void do_cxp_reboot(void);
 int send_fastboot_command(char *command, char *response);
 int get_fastboot_resp(int fd, char *response);
 int flash_image(char *partition, char *image_name, char *checksum);
