@@ -12,14 +12,23 @@ case "$1" in
             systemctl stop pwl-core.service pwl-fwupdate.service pwl-madpt.service pwl-pref.service
         fi
 
-        # remove fcc-unlock files
+        # Remove our FCC unlock hooks, and only ours: other packages may
+        # keep hooks in the same directory. Every hook of ours runs
+        # /opt/pwl/pwl-unlock/pwl_unlock, whatever vid:pid it is named after.
         if [ -d "/usr/lib/x86_64-linux-gnu/ModemManager/" ]; then
             fcc_unlock=/usr/lib/x86_64-linux-gnu/ModemManager/fcc-unlock.d
         else
             fcc_unlock=/usr/lib64/ModemManager/fcc-unlock.d
         fi
-        if [ -d ${fcc_unlock} ]; then
-            rm -rf ${fcc_unlock}
+        if [ -d "${fcc_unlock}" ]; then
+            for hook in "${fcc_unlock}"/*; do
+                [ -f "${hook}" ] || continue
+                if grep -q "/opt/pwl/pwl-unlock/pwl_unlock" "${hook}"; then
+                    rm -f "${hook}"
+                fi
+            done
+            # the directory goes only when nothing else is left in it
+            rmdir --ignore-fail-on-non-empty "${fcc_unlock}" || true
         fi
         ;;
 
