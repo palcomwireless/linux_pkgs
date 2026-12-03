@@ -59,6 +59,16 @@ enum Op {
 
 struct Action {
     Action(Op op, const std::string& cmd) : op(op), cmd(cmd) {}
+    // An OP_DOWNLOAD_FD action owns the image file's descriptor: load_buf()
+    // hands it over through fb_queue_flash_fd() and nothing else closes it.
+    // fastboot was a one-shot tool, so the process exit closed them; inside
+    // the fwupdate daemon each flash left ~20 open (WCL 2026-10-15), and
+    // action_list[].clear() is where they can go.
+    ~Action() {
+        if (fd >= 0) close(fd);
+    }
+    Action(const Action&) = delete;
+    Action& operator=(const Action&) = delete;
 
     Op op;
     std::string cmd;
