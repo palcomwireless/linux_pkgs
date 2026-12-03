@@ -4,13 +4,53 @@ set -e
 
 echo "pwl utility installation completed"
 
+# The dialog agent in every running user manager (logged-in users), so a
+# session that is already up gets it without logging out. Started only where
+# a graphical session is up: gdm's greeter and ssh-only users have a user
+# manager too, and an agent there has no desktop to show a dialog on.
+# systemctl --user -M needs systemd 248; 22.04 has 249.
+pwl_user_units() {
+    for u in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $2}'); do
+        if [ "$1" = start ]; then
+            systemctl --user -M "$u@" is-active -q graphical-session.target 2>/dev/null || continue
+            systemctl --user -M "$u@" daemon-reload 2>/dev/null || true
+        fi
+        systemctl --user -M "$u@" "$1" pwl-dialog-agent.service 2>/dev/null || true
+    done
+}
+
 case "$1" in
     configure)
+        # Make sure the system bus has read com.palcomwireless.pwl.core.conf
+        # before pwl-core starts: the dbus trigger runs only after this
+        # script, and an upgrade from a package that shipped the old
+        # com.pwl.core.conf leaves the bus without a policy for the new name
+        # until the next reload, so pwl-core could not own it.
+        systemctl reload dbus.service 2>/dev/null || \
+            dbus-send --system --type=method_call --dest=org.freedesktop.DBus \
+                      / org.freedesktop.DBus.ReloadConfig 2>/dev/null || true
+
+        # /opt/pwl belongs to root: every daemon on this line runs as root,
+        # and madpt and pref have no CAP_DAC_OVERRIDE in their sandbox, so a
+        # file left there by a build that ran as the pwl user (owner pwl,
+        # 0644) could not be rewritten, e.g. pref's preferred carrier id.
+        chown -R root:root /opt/pwl 2>/dev/null || true
+
+        # /run/pwl must exist before the sandboxed daemons start (it is in
+        # their ReadWritePaths); at boot systemd-tmpfiles-setup creates it
+        systemd-tmpfiles --create /usr/lib/tmpfiles.d/pwl.conf || mkdir -p /run/pwl
+
         # Enable & start pwl services
         path=/lib/systemd/system/
         if [ -f ${path}pwl-core.service ] && [ -f ${path}pwl-fwupdate.service ] && [ -f ${path}pwl-madpt.service ] && [ -f ${path}pwl-pref.service ]; then
             systemctl enable pwl-core.service pwl-fwupdate.service pwl-madpt.service pwl-pref.service
             systemctl start pwl-core.service pwl-fwupdate.service pwl-madpt.service pwl-pref.service
+
+            # Enable the per-user dialog agent for all user sessions
+            if [ -f /lib/systemd/user/pwl-dialog-agent.service ]; then
+                systemctl --global enable pwl-dialog-agent.service || true
+                pwl_user_units start
+            fi
 
             # Copy pwl fcc-unlock files to Modem Manager
             if [ -d "/usr/lib/x86_64-linux-gnu/ModemManager/" ]; then
@@ -24,9 +64,13 @@ case "$1" in
             chmod 755 -R ${mmpath}fcc-unlock.d
         fi
 
-        # Restart ModemManager after override conf added
+        # Apply the ModemManager drop-in and options. The helper computes
+        # /run/pwl/mm-options and restarts ModemManager once, only when a
+        # PWL device is present and the options are not applied yet.
         if [ -e /etc/systemd/system/ModemManager.service.d/pwl-mm-suspend-resume-options.conf ]; then
-            systemctl restart ModemManager.service
+            systemctl daemon-reload
+            udevadm control --reload || true
+            systemctl start pwl-mm-options.service || true
         fi
         ;;
     abort-upgrade|abort-remove|abort-deconfigure)
