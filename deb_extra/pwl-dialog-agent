@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+#
+# pwl-dialog-agent: per-user session agent that renders PWL dialogs.
+#
+# Listens on the system bus for com.palcomwireless.pwl.core NotifyDialogSignal and drives
+# zenity inside the user's own session. The root daemons (pwl-core,
+# pwl-fwupdate) only publish dialog content over D-Bus; they never spawn GUI
+# programs or touch the user's display credentials themselves
+# (security_analysis_linux_host_service.md F2/F6).
+#
+# dialog_type values:
+#   error           one-shot error dialog (message = text)
+#   progress-open   open the "Modem Update" progress dialog
+#   progress-update update percentage/text of the progress dialog
+#   progress-close  final message, then close the progress dialog
+#   config-open     open the "Module configuration" progress dialog
+#   config-close    close the "Module configuration" dialog
+
+import subprocess
+import sys
+
+import gi
+from gi.repository import Gio, GLib
+
+PWL_BUS_NAME = "com.palcomwireless.pwl.core"
+PWL_OBJ_PATH = "/com/palcomwireless/pwl/core"
+PWL_INTERFACE = "com.palcomwireless.pwl.core"
+PWL_SIGNAL = "NotifyDialogSignal"
+
+ZENITY = "zenity"
+
+
+class DialogAgent:
+    def __init__(self):
+        self.dialogs = {"progress": None, "config": None}
+
+    def _spawn_progress(self, key, text, percent, title):
+        self.close(key)
+        try:
+            proc = subprocess.Popen(
+                [ZENITY, "--progress", "--text=" + text,
+                 "--percentage=" + str(max(0, min(100, percent))),
+                 "--auto-close", "--no-cancel", "--width=600",
+                 "--title=" + title],
+                stdin=subprocess.PIPE, text=True)
+        except OSError as err:
+            print("pwl-dialog-agent: cannot run zenity: %s" % err,
+                  file=sys.stderr)
+            return
+        self.dialogs[key] = proc
+
+    def write(self, key, percent, message):
+        proc = self.dialogs.get(key)
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.stdin.write("%d\n" % max(0, min(100, percent)))
+            # zenity --progress treats "#text" lines as label updates
+            if message:
+                if not message.startswith("#"):
+                    message = "#" + message
+                proc.stdin.write(message.rstrip("\n") + "\n")
+            proc.stdin.flush()
+        except OSError:
+            self.close(key)
+
+    def close(self, key, final_message=None):
+        proc = self.dialogs.get(key)
+        if proc is None:
+            return
+        self.dialogs[key] = None
+        if proc.poll() is None:
+            try:
+                if final_message:
+                    if not final_message.startswith("#"):
+                        final_message = "#" + final_message
+                    proc.stdin.write(final_message.rstrip("\n") + "\n")
+                proc.stdin.write("100\n")
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+
+    def show_error(self, message):
+        try:
+            subprocess.Popen([ZENITY, "--error", "--text=" + message,
+                              "--title=Error"])
+        except OSError as err:
+            print("pwl-dialog-agent: cannot run zenity: %s" % err,
+                  file=sys.stderr)
+
+    def on_signal(self, connection, sender, path, interface, signal, params):
+        dialog_type, message, percent = params.unpack()
+        if dialog_type == "error":
+            self.show_error(message)
+        elif dialog_type == "progress-open":
+            self._spawn_progress("progress", message, percent, "Modem Update")
+        elif dialog_type == "progress-update":
+            self.write("progress", percent, message)
+        elif dialog_type == "progress-close":
+            self.close("progress", message)
+        elif dialog_type == "config-open":
+            self._spawn_progress("config", message, percent,
+                                 "Module configuration")
+        elif dialog_type == "config-close":
+            self.close("config")
+        else:
+            print("pwl-dialog-agent: unknown dialog type %r" % dialog_type,
+                  file=sys.stderr)
+
+
+def main():
+    agent = DialogAgent()
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    # Only pwl-core may raise a dialog: the bus policy lets only root own
+    # its name, while any local user may broadcast a signal.
+    bus.signal_subscribe(PWL_BUS_NAME, PWL_INTERFACE, PWL_SIGNAL, PWL_OBJ_PATH, None,
+                         Gio.DBusSignalFlags.NONE, agent.on_signal)
+
+    loop = GLib.MainLoop()
+    for sig in (2, 15):  # SIGINT, SIGTERM
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig,
+                             lambda *_: (loop.quit(), False)[1])
+    loop.run()
+    agent.close("progress")
+    agent.close("config")
+
+
+if __name__ == "__main__":
+    main()
