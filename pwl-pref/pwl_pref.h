@@ -26,7 +26,6 @@
 #define PWL_PREF_SET_CARRIER_RETRY_LIMIT 3
 #define MAX_PATH  260
 #define MAX_PCIE_VERSION_LENGTH         512
-#define MAX_PCIE_AP_VERSION_LENGTH      10
 
 #define SN_PREFIX   "SN: "
 #define IMEI_PREFIX "IMEI: "
