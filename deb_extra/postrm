@@ -5,11 +5,21 @@ set -e
 echo "pwl utility removal completed"
 
 case "$1" in
-    purge|remove|upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+    purge|remove)
         systemctl daemon-reload
 
-        # Restart ModemManager after override conf removed
-        systemctl restart ModemManager.service
+        # Drop the options and restart ModemManager plain, only on real
+        # removal. On upgrade the new postinst applies the options with at
+        # most one restart, so restarting here as well would disconnect
+        # the modem twice (security report F7).
+        rm -f /run/pwl/mm-options
+        # fwupdate masks ModemManager for the run of an update and unmasks
+        # it when done; stopped in between (this removal), it leaves the
+        # mask, and the restart below would fail until the next boot.
+        systemctl unmask --runtime ModemManager.service || true
+        systemctl restart ModemManager.service || true
+        ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
         systemctl daemon-reload
         ;;
     *)
