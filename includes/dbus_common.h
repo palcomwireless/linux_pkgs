@@ -19,7 +19,7 @@
 #define __GDBUS_COMMON_H__
 
 
-#define PWL_GDBUS_NAME          "com.pwl.core"
-#define PWL_GDBUS_OBJ_PATH      "/com/pwl/core"
+#define PWL_GDBUS_NAME          "com.palcomwireless.pwl.core"
+#define PWL_GDBUS_OBJ_PATH      "/com/palcomwireless/pwl/core"
 
 #endif
