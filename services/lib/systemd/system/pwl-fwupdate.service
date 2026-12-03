@@ -4,7 +4,46 @@ After=ModemManager.service pwl-madpt.service
 
 [Service]
 ExecStart=/opt/pwl/pwl-fwupdate/pwl_fwupdate
+# CWD matters: pwl_fwupdate opens relative-path work files (FirstTemp,
+# download_temp.dat, log.txt). With the default CWD "/" they landed in the
+# root directory, which ProtectSystem=strict makes read-only.
+WorkingDirectory=/opt/pwl
 Restart=on-failure
+
+# --- Hardening (0826b77 F6, part 1) ---
+# Still root on this line: F6 part 2 (a dedicated pwl user) needs a libmbim
+# built with -Dmbim_username=pwl, which the distribution's is not. The rest
+# of F6 applies as on the SNAP line: read-only system, no new privileges,
+# a reduced capability set, device nodes limited to the module's.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/pwl /run/pwl
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+# CAP_DAC_OVERRIDE (only) for the sysfs writes of a PCIe recovery
+# (t7xx_mode, /sys/bus/pci/rescan). ModemManager is stopped and masked
+# through systemd's socket, which needs no capability.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+UMask=0077
+# ProtectKernelTunables intentionally NOT set: pwl_fwupdate writes
+# t7xx_mode and /sys/bus/pci/rescan during PCIe module recovery.
+DevicePolicy=closed
+DeviceAllow=char-ttyUSB rw
+DeviceAllow=char-usb rw
+DeviceAllow=char-wwan_port rw
+# usbfs access for fastboot flashing (/dev/bus/usb/*)
+DeviceAllow=char-usb_device rw
 
 [Install]
 WantedBy=multi-user.target
