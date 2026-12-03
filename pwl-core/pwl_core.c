@@ -22,6 +22,7 @@
 #include "common.h"
 #include "dbus_common.h"
 #include "log.h"
+#include "pwl_mm.h"
 #include "pwl_core.h"
 
 extern gchar* pcieid_info[];
@@ -109,15 +110,28 @@ int get_device_node_path(char *full_path, char *device_node_path) {
 int get_device_mode(char *device_node_path, char *mode) {
     char buffer[DEVICE_MODE_LENGTH];
     char file_name[SHELL_CMD_RSP_LENGTH];
-    sprintf(file_name, "%s%s", device_node_path, DEVICE_MODE_NAME);
+    // device_node_path is itself SHELL_CMD_RSP_LENGTH, so appending the node
+    // name can exceed the buffer. With -D_FORTIFY_SOURCE that aborts the
+    // process, and this sits on the PCIe hardware reset path.
+    if (snprintf(file_name, sizeof(file_name), "%s%s",
+                 device_node_path, DEVICE_MODE_NAME) >= (int)sizeof(file_name)) {
+        PWL_LOG_ERR("Device node path too long: %s", device_node_path);
+        return RET_FAILED;
+    }
 
     PWL_LOG_DEBUG("Get mode from: %s", file_name);
 
     FILE *fp = fopen(file_name, "rb");
     if (fp) {
-        size_t read_bytes = fread(buffer, 1, DEVICE_MODE_LENGTH, fp);
-        strcpy(mode, buffer);
+        // fread neither terminates the buffer nor touches it when the file is
+        // empty, so a full read left mode[] without a NUL and strcpy ran off
+        // the end of both buffers. Leave room for the terminator and write it.
+        size_t read_bytes = fread(buffer, 1, sizeof(buffer) - 1, fp);
         fclose(fp);
+        buffer[read_bytes] = '\0';
+        // The caller's buffer is the same size, and buffer is now a string no
+        // longer than it.
+        strcpy(mode, buffer);
         return RET_OK;
     } else {
         PWL_LOG_ERR("File open fail!");
@@ -128,7 +142,11 @@ int get_device_mode(char *device_node_path, char *mode) {
 int set_device_mode(char *device_node_path, char *node, char *value) {
     // echo "reset" > ${device_path}t7xx_mode
     char file_name[SHELL_CMD_RSP_LENGTH];
-    sprintf(file_name, "%s%s", device_node_path, node);
+    if (snprintf(file_name, sizeof(file_name), "%s%s",
+                 device_node_path, node) >= (int)sizeof(file_name)) {
+        PWL_LOG_ERR("Device node path too long: %s", device_node_path);
+        return RET_FAILED;
+    }
 
     FILE *fp = fopen(file_name, "w");
     if (fp) {
@@ -370,32 +388,58 @@ void pci_mbim_device_deinit(void) {
     // g_ready_cb = NULL;
 }
 
-static void device_caps_cb(MbimDevice *dev, GAsyncResult *res) {
+// The caps check: check_module_info_v2() asks, device_caps_cb() answers on
+// the main loop. The check waits for that answer (g_caps_answered) instead
+// of a fixed 3 s: a healthy module answers in a fraction of a second, and a
+// slow one is not judged before it had its time. Each check has a number,
+// and an answer that belongs to an earlier check (it can still arrive after
+// that check gave up and closed the device) is ignored.
+#define PWL_CAPS_WAIT_SEC 10
+static pthread_mutex_t g_caps_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_caps_cond = PTHREAD_COND_INITIALIZER;
+static gboolean g_caps_answered = FALSE;
+static guint g_caps_check_no = 0;
+
+static void device_caps_cb(MbimDevice *dev, GAsyncResult *res, gpointer user_data) {
     PWL_LOG_DEBUG("== Device Caps CB ===");
     g_autoptr(MbimMessage) response = NULL;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *out_device_id = NULL;
     g_autofree gchar *out_firmware_info = NULL;
     g_autofree gchar *out_hardware_info = NULL;
+    gboolean pass = FALSE;
 
     response = mbim_device_command_finish(dev, res, &error);
-
-    mbim_message_device_caps_response_parse(response, NULL, NULL, NULL, NULL,
-                                            NULL, NULL, NULL, NULL, NULL,
-                                            &out_device_id, &out_firmware_info,
-                                            &out_hardware_info, &error);
-
-    if (DEBUG) PWL_LOG_DEBUG("[device_id]: %s", out_device_id);
-    if (DEBUG) PWL_LOG_DEBUG("[firmware_info]: %s", out_firmware_info);
-    if (DEBUG) PWL_LOG_DEBUG("[hardware_info]: %s", out_hardware_info);
-    //Check device info correct
-    g_device_cap_check_pass = FALSE;
-    if (out_firmware_info != NULL && out_hardware_info != NULL) {
-        if (strlen(out_firmware_info) > 0 && strlen(out_hardware_info) > 0) {
-            g_device_cap_check_pass = TRUE;
-            PWL_LOG_INFO("Device cap info responsed");
-        }
+    // No response at all (timeout, device closed) or an error status: there
+    // is nothing to parse.
+    if (response == NULL ||
+        !mbim_message_response_get_result(response, MBIM_MESSAGE_TYPE_COMMAND_DONE, &error) ||
+        !mbim_message_device_caps_response_parse(response, NULL, NULL, NULL, NULL,
+                                                 NULL, NULL, NULL, NULL, NULL,
+                                                 &out_device_id, &out_firmware_info,
+                                                 &out_hardware_info, &error)) {
+        PWL_LOG_ERR("Device caps query failed: %s", error ? error->message : "no response");
+    } else {
+        if (DEBUG) PWL_LOG_DEBUG("[device_id]: %s", out_device_id);
+        if (DEBUG) PWL_LOG_DEBUG("[firmware_info]: %s", out_firmware_info);
+        if (DEBUG) PWL_LOG_DEBUG("[hardware_info]: %s", out_hardware_info);
+        //Check device info correct
+        if (out_firmware_info != NULL && out_hardware_info != NULL &&
+            strlen(out_firmware_info) > 0 && strlen(out_hardware_info) > 0)
+            pass = TRUE;
     }
+
+    pthread_mutex_lock(&g_caps_mutex);
+    if (GPOINTER_TO_UINT(user_data) == g_caps_check_no) {
+        g_device_cap_check_pass = pass;
+        g_caps_answered = TRUE;
+        if (pass)
+            PWL_LOG_INFO("Device cap info responsed");
+        pthread_cond_signal(&g_caps_cond);
+    } else {
+        PWL_LOG_DEBUG("Device caps answer of an earlier check, ignored");
+    }
+    pthread_mutex_unlock(&g_caps_mutex);
 }
 
 static void pci_mbim_device_ready_cb() {
@@ -408,7 +452,8 @@ static void pci_mbim_device_ready_cb() {
             PWL_LOG_DEBUG("Mode: get device caps");
             message = mbim_message_device_caps_query_new(&error);
             mbim_device_command(g_pci_device, message, 10, NULL,
-                               (GAsyncReadyCallback)device_caps_cb, &error);
+                               (GAsyncReadyCallback)device_caps_cb,
+                               GUINT_TO_POINTER(g_caps_check_no));
             break;
 
         default:
@@ -418,14 +463,30 @@ static void pci_mbim_device_ready_cb() {
 
 int check_module_info_v2() {
     int check_result;
+    struct timespec deadline;
     g_mode = MODE_DEVICE_CAP;
+    pthread_mutex_lock(&g_caps_mutex);
+    g_caps_check_no++;
+    g_caps_answered = FALSE;
     g_device_cap_check_pass = FALSE;
+    pthread_mutex_unlock(&g_caps_mutex);
     if (RET_FAILED == pci_mbim_device_init(pci_mbim_device_ready_cb)) {
         PWL_LOG_ERR("Module cap info check fail!");
         pci_mbim_device_deinit();
         return RET_FAILED;
     }
-    sleep(3);
+    // Until the answer is there, PWL_CAPS_WAIT_SEC at most.
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += PWL_CAPS_WAIT_SEC;
+    pthread_mutex_lock(&g_caps_mutex);
+    while (!g_caps_answered) {
+        if (pthread_cond_timedwait(&g_caps_cond, &g_caps_mutex, &deadline) == ETIMEDOUT)
+            break;
+    }
+    if (!g_caps_answered)
+        PWL_LOG_ERR("No device caps answer in %d s", PWL_CAPS_WAIT_SEC);
+    g_caps_check_no++;   // an answer from here on is too late for this check
+    pthread_mutex_unlock(&g_caps_mutex);
     // Check module cap info
     if (g_device_cap_check_pass) {
         PWL_LOG_DEBUG("Check module cap pass");
@@ -439,8 +500,14 @@ int check_module_info_v2() {
 }
 
 void send_message_queue(uint32_t cid) {
-    mqd_t mq;
-    mq = mq_open(CID_DESTINATION(cid), O_WRONLY);
+    pwl_mq_t mq;
+    // Closed after the send; see send_message_reply() in common.c for what
+    // leaking one descriptor per message costs.
+    mq = pwl_mq_open(CID_DESTINATION(cid), 0);
+    if (mq == (pwl_mq_t) -1) {
+        PWL_LOG_ERR("mq_open %s failed: %s", CID_DESTINATION(cid), strerror(errno));
+        return;
+    }
 
     // message to be sent
     msg_buffer_t message;
@@ -449,7 +516,9 @@ void send_message_queue(uint32_t cid) {
     message.sender_id = PWL_MQ_ID_CORE;
 
     // msgsnd to send message
-    pwl_mq_send_timed(mq, &message, sizeof(message), cid);
+    if (pwl_mq_send(mq, &message, sizeof(message), 0) != 0)
+        PWL_LOG_ERR("request cid %s not sent: %s", cid_name[cid], strerror(errno));
+    pwl_mq_close(mq);
 }
 
 /*
@@ -601,15 +670,37 @@ static gboolean madpt_ready_method(pwlCore     *object,
 
     PWL_LOG_DEBUG("Madpt ready, send signal to get FW version!");
     pwl_core_emit_get_fw_version_signal(gp_skeleton);
+    pwl_core_complete_madpt_ready_method(object, invocation);
     return TRUE;
 
+}
+
+// The PCIe monitor thread wakes 60 s after start and takes a fastboot port
+// for a module stuck in fastboot (a bootup failure). When pwl_core itself
+// has already told fwupdate to update on this boot (madpt came up, the
+// versions were read, NoticeModuleRecoveryFinish went out), that port is
+// fwupdate's own flash: counting it reached MAX_BOOTUP_FAILURE (then 1) at once,
+// so the next genuine failure went idle without recovery, and pref and
+// fwupdate were told to start over on top of the running flash (ZM16 L5-2,
+// 2026-10-27 11:44). The flag is set when the signal goes out and cleared
+// when fwupdate reports its flash done; a stale flag is ignored after
+// FW_FLOW_STALE_SEC.
+#define FW_FLOW_STALE_SEC 1800
+static gboolean g_fw_flow_started = FALSE;
+static time_t g_fw_flow_started_at = 0;
+static void fw_flow_mark_started(void) { g_fw_flow_started = TRUE; g_fw_flow_started_at = time(NULL); }
+static void fw_flow_clear(void) { g_fw_flow_started = FALSE; }
+static gboolean fw_flow_in_progress(void) {
+    return g_fw_flow_started && (time(NULL) - g_fw_flow_started_at) < FW_FLOW_STALE_SEC;
 }
 
 static gboolean request_update_fw_version(pwlCore     *object,
                            GDBusMethodInvocation *invocation) {
 
     PWL_LOG_DEBUG("Received request, send signal to get FW version!");
+    fw_flow_clear();   // fwupdate asks for this once its flash is done
     pwl_core_emit_get_fw_version_signal(gp_skeleton);
+    pwl_core_complete_request_update_fw_version_method(object, invocation);
     return TRUE;
 }
 
@@ -635,9 +726,22 @@ static gboolean pending_recovery_timeout(gpointer data) {
         PWL_LOG_ERR("pref did not report the fw version within %d s, notifying fwupdate anyway", FW_VERSION_WAIT_SEC);
         gint type = g_pending_recovery_type;
         g_pending_recovery_type = -1;
+        fw_flow_mark_started();
         pwl_core_emit_notice_module_recovery_finish(gp_skeleton, type);
     }
     return G_SOURCE_REMOVE;
+}
+
+// Flash data for a recovery: the folders an update unpacked, or the .flz
+// files the firmware package ships. fwupdate unpacks the flz files itself
+// when the folders are gone (a pwl-firmware reinstall removes
+// /opt/pwl/firmware first), so a module stuck in fastboot can still be
+// recovered (2026-11-02).
+static gboolean flash_data_available(void) {
+    return access(UPDATE_FW_FOLDER_FILE, F_OK) == 0 ||
+           access(UPDATE_DEV_FOLDER_FILE, F_OK) == 0 ||
+           access(UPDATE_FW_FLZ_FILE, F_OK) == 0 ||
+           access(UPDATE_DEV_FLZ_FILE, F_OK) == 0;
 }
 
 static void refresh_versions_then_notify(gint type) {
@@ -665,6 +769,7 @@ static gboolean fw_version_updated_method(pwlCore     *object,
     }
     gint type = g_pending_recovery_type;
     g_pending_recovery_type = -1;
+    fw_flow_mark_started();
     pwl_core_emit_notice_module_recovery_finish(gp_skeleton, type);
     return TRUE;
 }
@@ -687,8 +792,21 @@ static gboolean ready_to_fcc_unlock_method(pwlCore     *object,
 
     PWL_LOG_DEBUG("FW update done, ready to fcc unlock");
 
+    pwl_core_complete_ready_to_fcc_unlock_method(object, invocation);
     return TRUE;
 
+}
+
+// Relay dialog content from the other PWL daemons (e.g. pwl-fwupdate) to the
+// per-user pwl-dialog agent, which renders it inside the user session.
+static gboolean notify_dialog_method(pwlCore     *object,
+                           GDBusMethodInvocation *invocation,
+                           const gchar *dialog_type,
+                           const gchar *message,
+                           gint         percent) {
+    pwl_core_emit_notify_dialog_signal(gp_skeleton, dialog_type, message, percent);
+    pwl_core_complete_notify_dialog_method(object, invocation);
+    return TRUE;
 }
 
 static gboolean gpio_reset_method(pwlCore     *object,
@@ -701,6 +819,7 @@ static gboolean gpio_reset_method(pwlCore     *object,
     } else {
         PWL_LOG_ERR("Reached HW reset retry limit!!! (%d,%d)", g_fw_update_retry_count, g_do_hw_reset_count);
     }
+    pwl_core_complete_gpio_reset_method(object, invocation);
     return TRUE;
 }
 
@@ -720,31 +839,14 @@ static gboolean gpio_reset_method(pwlCore     *object,
 //}
 
 int show_gpio_reset_failed() {
-    char env_variable[256] = {0};
-    FILE *fp = NULL;
-    fp = popen("find /run/user -name \"Xauthority\" 2>/dev/null | head -1", "r");
-    if (fp) {
-        size_t nread = fread(env_variable, sizeof(char), sizeof(env_variable)-1, fp);
-        pclose(fp);
-    }
-
-    env_variable[strcspn(env_variable, "\n")] = '\0';
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd),
-        "export DISPLAY=:0; "
-        "export XDG_CURRENT_DESKTOP=GNOME; "
-        "export XAUTHORITY=%s; "
-        "zenity --error --text='Reset failed.' --title='Error'",
-        env_variable);
-        int ret = system(cmd);
-    if (ret == -1) {
-        PWL_LOG_ERR("system() call failed");
+    // The dialog is rendered by the per-user pwl-dialog agent listening for
+    // NotifyDialogSignal; a root daemon must not reach into user sessions.
+    if (gp_skeleton == NULL) {
+        PWL_LOG_ERR("skeleton not ready, can't notify reset failed dialog");
         return -1;
-    } else {
-        int exit_code = WEXITSTATUS(ret);
-        PWL_LOG_INFO("zenity exit code: %d", exit_code);
-        return exit_code;
     }
+    pwl_core_emit_notify_dialog_signal(gp_skeleton, "error", "Reset failed.", 0);
+    return 0;
 }
 
 static gboolean hw_reset() {
@@ -765,11 +867,10 @@ static gboolean hw_reset() {
         return -1;
     }
 
-    // Get SKU ID
-    sprintf(system_cmd, "dmidecode -t 1 | grep SKU | awk -F ' ' '{print$3}'");
-    fp = popen(system_cmd, "r");
+    // Get SKU ID (sysfs DMI node is world-readable; dmidecode needs root)
+    fp = fopen("/sys/class/dmi/id/product_sku", "r");
     if (fp == NULL) {
-        PWL_LOG_ERR("[GPIO] gpio init system_cmd dmidecode error");
+        PWL_LOG_ERR("[GPIO] gpio reset read product_sku error");
         return -1;
     }
 
@@ -777,7 +878,7 @@ static gboolean hw_reset() {
         SKU_id[strcspn(SKU_id, "\n")] = 0;
         PWL_LOG_DEBUG("[GPIO] gpio reset SKU_id: %s", SKU_id);
     }
-    pclose(fp);
+    fclose(fp);
     fp = NULL;
 
     for (i = 0; i < search_array_len; ++i){
@@ -849,7 +950,7 @@ int gpio_init() {
     char SKU_id[16];
     char gpio_path[64] = {0};
     int search_array_len = sizeof(g_skuid_to_gpio) / sizeof(s_skuid_to_gpio);
-    int i, gpio;
+    int i, gpio = -1;
     int ret = -1;
 
     // Check gpio export exist
@@ -860,11 +961,10 @@ int gpio_init() {
         return -1;
     }
 
-    // Get SKU ID
-    sprintf(system_cmd, "dmidecode -t 1 | grep SKU | awk -F ' ' '{print$3}'");
-    fp = popen(system_cmd, "r");
+    // Get SKU ID (sysfs DMI node is world-readable; dmidecode needs root)
+    fp = fopen("/sys/class/dmi/id/product_sku", "r");
     if (fp == NULL) {
-        PWL_LOG_ERR("[GPIO] gpio init system_cmd dmidecode error");
+        PWL_LOG_ERR("[GPIO] gpio init read product_sku error");
         return -1;
     }
 
@@ -872,7 +972,7 @@ int gpio_init() {
         SKU_id[strcspn(SKU_id, "\n")] = 0;
         PWL_LOG_DEBUG("[GPIO] gpio init SKU_id: %s", SKU_id);
     }
-    pclose(fp);
+    fclose(fp);
     fp = NULL;
 
     for (i = 0; i < search_array_len; ++i) {
@@ -884,13 +984,13 @@ int gpio_init() {
         }
     }
 
-    if (gpio == -1) {
-        PWL_LOG_ERR("[GPIO] gpio not support yet, abort!");
+    if (i == search_array_len) {
+        PWL_LOG_ERR("[GPIO] gpio init don't find skuid form table");
         return -1;
     }
 
-    if (i == search_array_len) {
-        PWL_LOG_ERR("[GPIO] gpio init don't find skuid form table");
+    if (gpio == -1) {
+        PWL_LOG_ERR("[GPIO] gpio not support yet, abort!");
         return -1;
     }
 
@@ -947,6 +1047,7 @@ static void bus_acquired_hdl(GDBusConnection *connection,
     (void) g_signal_connect(gp_skeleton, "handle-fw-version-updated-method", G_CALLBACK(fw_version_updated_method), NULL);
     (void) g_signal_connect(gp_skeleton, "handle-ready-to-fcc-unlock-method", G_CALLBACK(ready_to_fcc_unlock_method), NULL);
     (void) g_signal_connect(gp_skeleton, "handle-gpio-reset-method", G_CALLBACK(gpio_reset_method), NULL);
+    (void) g_signal_connect(gp_skeleton, "handle-notify-dialog-method", G_CALLBACK(notify_dialog_method), NULL);
     //(void) g_signal_connect(gp_skeleton, "handle-request-retry-fw-update-method", G_CALLBACK(request_retry_fw_update_method), NULL);
 
     /** Fourth step: Export interface skeleton. */
@@ -979,18 +1080,275 @@ static void name_lost_hdl(GDBusConnection *connection,
     g_main_loop_quit(gp_loop);
 }
 
+/*
+ * Is this INITIALIZED a SIM insert? The module sends INITIALIZED whenever
+ * the SIM finishes init: on a real insert, but also when the module comes
+ * back (after a flash, CXP reboot, recovery, resume) and at host boot, if
+ * the SIM is not ready yet when the MBIM port is opened. Those look the same
+ * (NOT_INITIALIZED -> INITIALIZED). A real insert is the only one where the
+ * module said SIM_NOT_INSERTED first, so the card state seen last decides:
+ *   ABSENT  -> INITIALIZED: insert.
+ *   UNKNOWN -> INITIALIZED: the first card seen since host boot counts once
+ *                           (boot with a card in); after that it is the
+ *                           module coming back, not an insert, unless the
+ *                           card's ICCID differs from the one seen last
+ *                           (a card swapped while the module was away).
+ *   PRESENT -> INITIALIZED: not an insert.
+ * A PRESENT state becomes UNKNOWN after each MBIM open and is asked for at
+ * once, so a card pulled while the module was away is seen as ABSENT; an
+ * ABSENT state stays, so a card put in while it was away is an insert. The "Sim eject"
+ * pwl_core sends when the port goes away is not the module's word on the
+ * card and leaves the state UNKNOWN. ZM16 0E1C, 2026-11-12.
+ *
+ * An insert leaves a mark for whoever acts on it (both modules, 2026-11-13):
+ *   ZM16: Sim_insert_pending in fw_update_status, which gives a machine
+ *         blocked by failed flashes one more update check (pwl_fwupdate
+ *         reads and clears it).
+ *   ZXL2: SIM_INSERT_MARKER_FILE; pwl-pref runs its carrier check only when
+ *         the file is there, and removes it.
+ */
+typedef enum {
+    CARD_UNKNOWN,
+    CARD_ABSENT,
+    CARD_PRESENT,
+} card_state_t;
+static card_state_t g_card_state = CARD_UNKNOWN;
+
+// Gone at host boot (/run is tmpfs), kept across pwl_core restarts. Holds
+// two lines: a SHA-256 of the ICCID and a SHA-256 of the IMSI of the card
+// seen last (never the numbers themselves); a line is empty while that
+// number was not reported. Both are kept because test SIMs can share an
+// ICCID (the Telstra and SoftBank test cards do) and differ in the IMSI.
+#define CARD_SEEN_SINCE_BOOT_FILE "/run/pwl/card-seen-since-boot"
+
+// Also kept in the process: if the file cannot be written, every later
+// return of the module would look like the first card of this boot, and
+// that counts as a SIM insert (the update check then runs again each time).
+static gboolean g_card_seen_in_process = FALSE;
+
+static gboolean card_seen_since_boot(void) {
+    return g_card_seen_in_process ||
+           g_file_test(CARD_SEEN_SINCE_BOOT_FILE, G_FILE_TEST_EXISTS);
+}
+
+// What the module gives for the ICCID and the IMSI is only used when it
+// looks like one: while ModemManager holds the module the answer can be
+// empty or a stray byte (an IMSI of "\x04" after a pwl_core restart,
+// test-9 ZXL2, 2026-11-16), and hashing that would make the next real
+// answer look like another card.
+static gboolean id_looks_valid(const char *id, size_t min_len, size_t max_len,
+                               const char *chars) {
+    if (id == NULL)
+        return FALSE;
+    size_t n = strlen(id);
+    return n >= min_len && n <= max_len && strspn(id, chars) == n;
+}
+
+static const char *valid_iccid(const char *iccid) {
+    return id_looks_valid(iccid, 18, 22, "0123456789Ff") ? iccid : NULL;
+}
+
+static const char *valid_imsi(const char *imsi) {
+    return id_looks_valid(imsi, 6, 15, "0123456789") ? imsi : NULL;
+}
+
+// A SHA-256 of an ICCID or IMSI in hex, or NULL when id is empty. Caller frees.
+static gchar *id_hash(const char *id) {
+    if (id == NULL || *id == '\0')
+        return NULL;
+    return g_compute_checksum_for_string(G_CHECKSUM_SHA256, id, -1);
+}
+
+static gboolean is_sha256_hex(const char *s) {
+    return strlen(s) == 64 && strspn(s, "0123456789abcdef") == 64;
+}
+
+// The ICCID and IMSI hashes recorded last; each NULL when not recorded.
+// Anything but a SHA-256 in hex (an empty line, or what an earlier build
+// wrote) counts as no record. Caller frees both.
+static void card_seen_hashes(gchar **iccid_hash, gchar **imsi_hash) {
+    *iccid_hash = NULL;
+    *imsi_hash = NULL;
+    g_autofree gchar *s = NULL;
+    if (!g_file_get_contents(CARD_SEEN_SINCE_BOOT_FILE, &s, NULL, NULL))
+        return;
+    g_auto(GStrv) lines = g_strsplit(s, "\n", 3);
+    if (lines[0] == NULL)
+        return;
+    if (is_sha256_hex(g_strstrip(lines[0])))
+        *iccid_hash = g_strdup(lines[0]);
+    if (lines[1] != NULL && is_sha256_hex(g_strstrip(lines[1])))
+        *imsi_hash = g_strdup(lines[1]);
+}
+
+// Records that a card state was seen since host boot, and the card's ICCID
+// and IMSI hashes. A number the module did not give keeps its earlier
+// hash, except the IMSI of a card whose ICCID changed.
+static void mark_card_seen_since_boot(const char *iccid, const char *imsi) {
+    g_autofree gchar *iccid_h = id_hash(iccid);
+    g_autofree gchar *imsi_h = id_hash(imsi);
+    if (iccid_h == NULL && imsi_h == NULL && card_seen_since_boot())
+        return;
+    g_card_seen_in_process = TRUE;
+    g_autofree gchar *old_iccid_h = NULL;
+    g_autofree gchar *old_imsi_h = NULL;
+    card_seen_hashes(&old_iccid_h, &old_imsi_h);
+    gboolean new_card = (iccid_h != NULL && old_iccid_h != NULL &&
+                         strcmp(iccid_h, old_iccid_h) != 0);
+    const char *keep_iccid = iccid_h ? iccid_h : old_iccid_h;
+    const char *keep_imsi = imsi_h ? imsi_h : (new_card ? NULL : old_imsi_h);
+    g_autofree gchar *content = g_strdup_printf("%s\n%s\n", keep_iccid ? keep_iccid : "",
+                                                keep_imsi ? keep_imsi : "");
+    g_mkdir_with_parents("/run/pwl", 0755);
+    // 0600 as well, though only hashes are kept.
+    if (!g_file_set_contents_full(CARD_SEEN_SINCE_BOOT_FILE, content, -1,
+                                  G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL))
+        PWL_LOG_ERR("Can't write %s", CARD_SEEN_SINCE_BOOT_FILE);
+}
+
+// The last 4 digits of an ICCID or IMSI, enough to tell cards apart in a log.
+static const char *id_tail(const char *id) {
+    size_t n = id ? strlen(id) : 0;
+    return n == 0 ? "?" : (n > 4 ? id + n - 4 : id);
+}
+
+// Returns TRUE when ready_state is a SIM insert by the rules above. iccid
+// and imsi are the card's ICCID and IMSI from the same message, or NULL.
+static gboolean track_card_state(MbimSubscriberReadyState ready_state, const char *iccid,
+                                 const char *imsi, const char *from) {
+    card_state_t prev = g_card_state;
+    gboolean insert = FALSE;
+    gboolean other_card = FALSE;
+
+    iccid = valid_iccid(iccid);
+    imsi = valid_imsi(imsi);
+
+    switch (ready_state) {
+    case MBIM_SUBSCRIBER_READY_STATE_SIM_NOT_INSERTED:
+        g_card_state = CARD_ABSENT;
+        mark_card_seen_since_boot(NULL, NULL);
+        break;
+    case MBIM_SUBSCRIBER_READY_STATE_INITIALIZED:
+        if (prev == CARD_ABSENT) {
+            insert = TRUE;
+        } else if (prev == CARD_UNKNOWN) {
+            if (!card_seen_since_boot()) {
+                insert = TRUE;
+            } else {
+                // Swapped while the module was away: no SIM_NOT_INSERTED
+                // was seen, only the card tells. Another ICCID or another
+                // IMSI is another card; a number not given is not compared.
+                g_autofree gchar *last_iccid_h = NULL;
+                g_autofree gchar *last_imsi_h = NULL;
+                card_seen_hashes(&last_iccid_h, &last_imsi_h);
+                g_autofree gchar *iccid_h = id_hash(iccid);
+                g_autofree gchar *imsi_h = id_hash(imsi);
+                if ((iccid_h && last_iccid_h && strcmp(iccid_h, last_iccid_h) != 0) ||
+                    (imsi_h && last_imsi_h && strcmp(imsi_h, last_imsi_h) != 0))
+                    insert = other_card = TRUE;
+            }
+        }
+        g_card_state = CARD_PRESENT;
+        mark_card_seen_since_boot(iccid, imsi);
+        break;
+    default:
+        // NOT_INITIALIZED comes both on an insert and when the module comes
+        // back; the others do not say whether a card went in.
+        return FALSE;
+    }
+
+    if (prev != g_card_state || insert)
+        PWL_LOG_INFO("SIM card %s -> %s (%s, ICCID ...%s, IMSI ...%s)%s",
+                     prev == CARD_ABSENT ? "absent" : prev == CARD_PRESENT ? "present" : "unknown",
+                     g_card_state == CARD_ABSENT ? "absent" : "present", from,
+                     id_tail(iccid), id_tail(imsi),
+                     !insert ? "" : other_card ? ": SIM insert (another card)" : ": SIM insert");
+    if (insert) {
+        if (pwl_get_device_type() == PWL_DEVICE_TYPE_PCIE) {
+            set_fw_update_status_value(SIM_INSERT_PENDING, 1);
+        } else {
+            g_mkdir_with_parents("/run/pwl", 0755);
+            if (!g_file_set_contents(SIM_INSERT_MARKER_FILE, "1\n", -1, NULL))
+                PWL_LOG_ERR("Can't write %s", SIM_INSERT_MARKER_FILE);
+        }
+    }
+    return insert;
+}
+
+static void subscriber_ready_status_query_cb(MbimDevice *dev, GAsyncResult *res, gpointer user_data) {
+    g_autoptr(GError) error = NULL;
+    g_autoptr(MbimMessage) response = NULL;
+    MbimSubscriberReadyState ready_state;
+    g_autofree gchar *iccid = NULL;
+    g_autofree gchar *imsi = NULL;
+    gboolean success;
+
+    response = mbim_device_command_finish(dev, res, &error);
+    if (!response ||
+        !mbim_message_response_get_result(response, MBIM_MESSAGE_TYPE_COMMAND_DONE, &error)) {
+        PWL_LOG_ERR("SIM state query failed: %s", error ? error->message : "no response");
+        return;
+    }
+
+    // Right after the module comes back it may still answer in the MBIMEx
+    // v1 layout while the device says v3 (seen on ZM16 0E1C: "76 < 80"), so
+    // the other layout is tried when the expected one does not parse.
+    gboolean v3 = mbim_device_check_ms_mbimex_version(dev, 3, 0);
+    for (int i = 0; i < 2; i++, v3 = !v3) {
+        g_clear_error(&error);
+        g_clear_pointer(&iccid, g_free);
+        g_clear_pointer(&imsi, g_free);
+        if (v3)
+            success = mbim_message_ms_basic_connect_v3_subscriber_ready_status_response_parse(
+                      response, &ready_state, NULL, &imsi, &iccid, NULL, NULL, NULL, &error);
+        else
+            success = mbim_message_subscriber_ready_status_response_parse(
+                      response, &ready_state, &imsi, &iccid, NULL, NULL, NULL, &error);
+        if (success)
+            break;
+    }
+    if (!success) {
+        PWL_LOG_ERR("SIM state query parse failed: %s", error ? error->message : "");
+        return;
+    }
+
+    PWL_LOG_DEBUG("SIM state query: %s", mbim_subscriber_ready_state_get_string(ready_state));
+    // An insert found by the query goes out like the module's own
+    // INITIALIZED would; anything else is not sent, so a query alone never
+    // starts an update check.
+    if (track_card_state(ready_state, iccid, imsi, "query"))
+        pwl_core_emit_subscriber_ready_state_change(gp_skeleton, PWL_SIM_STATE_INITIALIZED);
+}
+
+static void query_card_state(MbimDevice *dev) {
+    g_autoptr(MbimMessage) message = mbim_message_subscriber_ready_status_query_new(NULL);
+    mbim_device_command(dev, message, 10, NULL,
+                        (GAsyncReadyCallback) subscriber_ready_status_query_cb, NULL);
+}
+
 static void subscriber_ready_status_update(MbimDevice *dev, MbimMessage *message) {
     MbimSubscriberReadyState ready_state;
+    g_autofree gchar *iccid = NULL;
+    g_autofree gchar *imsi = NULL;
     gboolean success = FALSE;
 
-    if (mbim_device_check_ms_mbimex_version(dev, 3, 0)) {
-        success = mbim_message_ms_basic_connect_v3_subscriber_ready_status_notification_parse(
-                  message, &ready_state, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-        if (!success) return;
-    } else {
-        success = mbim_message_subscriber_ready_status_notification_parse(
-                  message, &ready_state, NULL, NULL, NULL, NULL, NULL, NULL);
-        if (!success) return;
+    // Like the query answer: right after the module comes back it may send
+    // the v1 layout while the device says v3, so the other layout is tried
+    // when the expected one does not parse.
+    gboolean v3 = mbim_device_check_ms_mbimex_version(dev, 3, 0);
+    for (int i = 0; i < 2 && !success; i++, v3 = !v3) {
+        g_clear_pointer(&iccid, g_free);
+        g_clear_pointer(&imsi, g_free);
+        if (v3)
+            success = mbim_message_ms_basic_connect_v3_subscriber_ready_status_notification_parse(
+                      message, &ready_state, NULL, &imsi, &iccid, NULL, NULL, NULL, NULL);
+        else
+            success = mbim_message_subscriber_ready_status_notification_parse(
+                      message, &ready_state, &imsi, &iccid, NULL, NULL, NULL, NULL);
+    }
+    if (!success) {
+        PWL_LOG_ERR("SIM state notification parse failed");
+        return;
     }
 
     pwl_sim_state_t state = PWL_SIM_STATE_UNKNOWN;
@@ -1027,6 +1385,7 @@ static void subscriber_ready_status_update(MbimDevice *dev, MbimMessage *message
         break;
     }
 
+    track_card_state(ready_state, iccid, imsi, "module");
     pwl_core_emit_subscriber_ready_state_change(gp_skeleton, state);
 }
 
@@ -1129,7 +1488,7 @@ static void mbim_device_error_cb(MbimDevice *dev, GError *error) {
         g_device = NULL;
 
         // retry
-        GThread *mbim_thread = g_thread_new("mbim_thread", mbim_device_thread, NULL);
+        g_thread_unref(g_thread_new("mbim_thread", mbim_device_thread, NULL));
     }
 }
 
@@ -1138,6 +1497,11 @@ static void mbim_device_removed_cb(MbimDevice *dev) {
 
     g_signal_handlers_disconnect_by_func(dev, mbim_device_error_cb, NULL);
     g_signal_handlers_disconnect_by_func(dev, mbim_device_removed_cb, NULL);
+    // Not the module's word on the card: the state is asked again when the
+    // port comes back. ABSENT stays, so a card put in while the module was
+    // away is ABSENT -> INITIALIZED, an insert.
+    if (g_card_state == CARD_PRESENT)
+        g_card_state = CARD_UNKNOWN;
     pwl_core_emit_subscriber_ready_state_change(gp_skeleton, PWL_SIM_STATE_NOT_INSERTED);
     device_close();
 
@@ -1150,7 +1514,7 @@ static void mbim_device_removed_cb(MbimDevice *dev) {
     g_device = NULL;
 
     // retry
-    GThread *mbim_thread = g_thread_new("mbim_thread", mbim_device_thread, NULL);
+    g_thread_unref(g_thread_new("mbim_thread", mbim_device_thread, NULL));
 }
 
 
@@ -1174,7 +1538,7 @@ static void device_open_cb(MbimDevice *dev, GAsyncResult *res) {
         PWL_LOG_ERR("Couldn't open Mbim Device: %s\n", error->message);
 
         // retry
-        GThread *mbim_thread = g_thread_new("mbim_thread", mbim_device_thread, NULL);
+        g_thread_unref(g_thread_new("mbim_thread", mbim_device_thread, NULL));
         return;
     }
 
@@ -1188,6 +1552,10 @@ static void device_open_cb(MbimDevice *dev, GAsyncResult *res) {
 
     g_signal_connect(g_device, MBIM_DEVICE_SIGNAL_INDICATE_STATUS,
                      G_CALLBACK(mbim_indication_cb), NULL);
+
+    if (g_card_state == CARD_PRESENT)
+        g_card_state = CARD_UNKNOWN;
+    query_card_state(g_device);
 }
 
 
@@ -1199,7 +1567,7 @@ static void device_new_cb(GObject *unused, GAsyncResult *res) {
         PWL_LOG_ERR("Couldn't create MbimDevice object: %s\n", error->message);
 
         // retry
-        GThread *mbim_thread = g_thread_new("mbim_thread", mbim_device_thread, NULL);
+        g_thread_unref(g_thread_new("mbim_thread", mbim_device_thread, NULL));
         return;
     }
 
@@ -1265,21 +1633,26 @@ static gpointer mbim_monitor_thread_func(gpointer data) {
         memset(port, 0, sizeof(port));
         if (find_abnormal_port(port, sizeof(port)) == RET_OK) {
             // Module in abnormal state, check if hw reset
+            if (fw_flow_in_progress()) {
+                // The module was up at boot (madpt announced itself) and
+                // fwupdate is flashing on our own request: leave the
+                // recovery to it, nothing failed.
+                PWL_LOG_INFO("fastboot port belongs to our own update, not a bootup failure");
+                break;
+            }
             g_bootup_failure_count++;
             set_bootup_status_value(BOOTUP_FAILURE_COUNT, g_bootup_failure_count);
             if (g_bootup_failure_count <= g_bootup_failure_limit) {
                 // Bootup Failure < Max failure, do hw reset
                 PWL_LOG_DEBUG("Do flash recovery check");
 
-                // Check if flash data folder exist
-                if (access(UPDATE_FW_FOLDER_FILE, F_OK) == 0 ||
-                    access(UPDATE_DEV_FOLDER_FILE, F_OK) == 0) {
+                if (flash_data_available()) {
                     // Notice pref to update fw version; fwupdate is told
                     // when pref is done (see refresh_versions_then_notify)
                     PWL_LOG_INFO("Notify pref to update fw version");
                     refresh_versions_then_notify(PCIE_UPDATE_BASE_FLASH_FOLDER);
                 } else {
-                    PWL_LOG_DEBUG("Flash data folder not exist, in to idle");
+                    PWL_LOG_DEBUG("No flash data (unpacked folders or flz files), in to idle");
                 }
                 break;
             } else {
@@ -1297,15 +1670,13 @@ static gpointer mbim_monitor_thread_func(gpointer data) {
             } else {
                 // Rescan failure >= Max Failure, do hw reset
                 PWL_LOG_DEBUG("Rescan count reach max limit, do flash recovery check.");
-                // Check if flash data folder exist
-                if (access(UPDATE_FW_FOLDER_FILE, F_OK) == 0 ||
-                    access(UPDATE_DEV_FOLDER_FILE, F_OK) == 0) {
+                if (flash_data_available()) {
                     // Notice pref to update fw version; fwupdate is told
                     // when pref is done (see refresh_versions_then_notify)
                     PWL_LOG_INFO("Notify pref to update fw version");
                     refresh_versions_then_notify(PCIE_UPDATE_BASE_FLASH_FOLDER);
                 } else {
-                    PWL_LOG_DEBUG("Flash data folder not exist, in to idle");
+                    PWL_LOG_DEBUG("No flash data (unpacked folders or flz files), in to idle");
                 }
                 break;
             }
@@ -1368,6 +1739,7 @@ void update_autosuspend_delay() {
     FILE *fp = popen(cmd, "r");
     if (fp == NULL) {
         PWL_LOG_ERR("device id check cmd error!!!");
+        return;
     }
 
     char response[200];
@@ -1400,7 +1772,7 @@ void update_autosuspend_delay() {
 gint main() {
     PWL_LOG_INFO("start");
 
-    GThread *mbim_thread = g_thread_new("mbim_thread", mbim_device_thread, NULL);
+    g_thread_unref(g_thread_new("mbim_thread", mbim_device_thread, NULL));
 
     gint owner_id = g_bus_own_name(G_BUS_TYPE_SYSTEM, PWL_GDBUS_NAME,
                                    G_BUS_NAME_OWNER_FLAGS_NONE, bus_acquired_hdl,
@@ -1422,6 +1794,8 @@ gint main() {
     }
 
     pwl_device_type_t type = pwl_get_device_type_await();
+    if (type != PWL_DEVICE_TYPE_UNKNOWN)
+        pwl_mm_wait_settled(PWL_MM_SETTLE_WAIT_SEC);   // let ModemManager initialize the module first
     if (type == PWL_DEVICE_TYPE_USB) {
         gpio_init();
     } else if (type == PWL_DEVICE_TYPE_PCIE) {
@@ -1443,7 +1817,7 @@ gint main() {
             g_bootup_failure_count = 0;
         }
         PWL_LOG_DEBUG("Type is PWL_DEVICE_TYPE_PCIE, start monitor thread");
-        GThread *mbim_monitor_thread = g_thread_new("mbim_monitor_thread", mbim_monitor_thread_func, NULL);
+        g_thread_unref(g_thread_new("mbim_monitor_thread", mbim_monitor_thread_func, NULL));
     }
 
     gp_loop = g_main_loop_new(NULL, FALSE);
