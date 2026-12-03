@@ -5,13 +5,12 @@ INCLUDE_DIRECTORIES(/usr/include/gio-unix-2.0)
 
 INCLUDE_DIRECTORIES(${PROJECT_BINARY_DIR}/ /usr/local/include/libmbim-glib /usr/include/libmbim-glib)
 
-link_directories(${PROJECT_BINARY_DIR}/)
-
 add_executable(pwl_madpt
                pwl_madpt.c
                pwl_mbimdeviceadpt.c
                pwl_atchannel.c
                ${PROJECT_SOURCE_DIR}/common/common.c
+               ${PROJECT_SOURCE_DIR}/common/pwl_ipc.c ${PROJECT_SOURCE_DIR}/common/pwl_mm.c
                ${PROJECT_BINARY_DIR}/CoreGdbusGenerated.c)
 
 find_package(PkgConfig REQUIRED)
