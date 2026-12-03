@@ -26,6 +26,7 @@
 #include "common.h"
 #include "dbus_common.h"
 #include "log.h"
+#include "pwl_mm.h"
 #include "pwl_atchannel.h"
 #include "pwl_madpt.h"
 #include "pwl_mbimdeviceadpt.h"
@@ -111,12 +112,22 @@ gboolean at_resp_parsing(const gchar *rsp, gchar *buff_ptr, guint32 buff_size) {
     }
 
     // look for OK or ERROR in response
-    gchar* end = strstr(rsp, "\r\n\r\nOK");
+    //
+    // Searched from start rather than from rsp. start has already been moved
+    // past the echoed command, so a terminator found before it makes
+    // (end - start) negative -- and that reaches strncpy() below as a size_t,
+    // asking it to pad the destination with gigabytes of NULs. A response with
+    // no body is exactly that shape: the echo, then "\r\n\r\nOK", whose '\r'
+    // sits one byte before the '\n' that start was moved to.
+    gchar *search = (start != NULL) ? start : (gchar *) rsp;
+    gchar* end = strstr(search, "\r\n\r\nOK");
     if (end == NULL)
     {
-        end = strstr(rsp, "OK");
+        end = strstr(search, "OK");
         if (end == NULL && (strlen(rsp) == PWL_MQ_MAX_RESP)) {
-            end = start + PWL_MQ_MAX_RESP;
+            // Everything that is left. "start + PWL_MQ_MAX_RESP" pointed past
+            // the end of the buffer whenever start had moved at all.
+            end = search + strlen(search);
         }
         if (strstr(rsp, "ERROR") != NULL) {
             return FALSE;
@@ -154,7 +165,10 @@ gboolean at_resp_parsing(const gchar *rsp, gchar *buff_ptr, guint32 buff_size) {
     gint size = end - start;
     if (buff_size > strlen(start)) {
         memset(buff_ptr, '\0', buff_size);
-        if (size == 0) { // response of just 'OK'
+        // <= rather than ==: the search above cannot return a terminator before
+        // start any more, but a negative length here is never a copy anyone
+        // meant, and strncpy takes it as an enormous unsigned one.
+        if (size <= 0) { // response of just 'OK'
             strncpy(buff_ptr, start, strlen(start));
         } else {
             strncpy(buff_ptr, start, size);
@@ -290,13 +304,17 @@ gboolean gdbus_init(void) {
 
     do {
         b_ret = TRUE;
-        gp_loop = g_main_loop_new(NULL, FALSE);   /** create main loop, but do not start it.*/
+        /** create main loop once; re-entry (e.g. from dbus_service_is_ready)
+            must not leak the previously allocated loop. */
+        if (gp_loop == NULL)
+            gp_loop = g_main_loop_new(NULL, FALSE);
 
         /** First step: get a connection */
         conn = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &p_conn_error);
 
         if (NULL == p_conn_error) {
             /** Second step: try to get a connection to the given bus.*/
+            g_clear_object(&gp_proxy);   /* drop any stale proxy before re-creating */
             gp_proxy = pwl_core_proxy_new_sync(conn,
                                                G_DBUS_PROXY_FLAGS_NONE,
                                                PWL_GDBUS_NAME,
@@ -305,12 +323,12 @@ gboolean gdbus_init(void) {
                                                &p_proxy_error);
             if (0 == gp_proxy) {
                 PWL_LOG_ERR("gdbus_init: Failed to create proxy. Reason: %s.", p_proxy_error->message);
-                g_error_free(p_proxy_error);
+                g_clear_error(&p_proxy_error);   /* NULL it: the loop retries with the same pointer */
                 b_ret = FALSE;
             }
         } else {
             PWL_LOG_ERR("gdbus_init: Failed to connect to dbus. Reason: %s.", p_conn_error->message);
-            g_error_free(p_conn_error);
+            g_clear_error(&p_conn_error);
             b_ret = FALSE;
         }
         sleep(1);
@@ -324,23 +342,38 @@ gboolean gdbus_init(void) {
 }
 
 gboolean dbus_service_is_ready(void) {
+    // Ask the bus driver, not the proxy. The proxy's cached owner comes
+    // from NameOwnerChanged, which GDBus delivers through the main loop,
+    // and the loop is not running yet here (it starts after this wait):
+    // a proxy made before core owned the name stayed at NULL for ever
+    // (pref and fwupdate after a reboot, test-9, 2026-10-21). The proxy
+    // catches up as soon as the loop runs, before any signal from core.
     gchar *owner_name = NULL;
-    owner_name = g_dbus_proxy_get_name_owner((GDBusProxy*)gp_proxy);
+    owner_name = pwl_dbus_name_owner(g_dbus_proxy_get_connection((GDBusProxy*)gp_proxy), PWL_GDBUS_NAME);
     if(NULL != owner_name) {
         PWL_LOG_DEBUG("Owner Name: %s", owner_name);
         g_free(owner_name);
         return TRUE;
     } else {
         PWL_LOG_ERR("Owner Name is NULL.");
+        // Only wait: the handlers registered in gdbus_init() get core's
+        // signals once it owns the name. Running gdbus_init() again here
+        // made a second proxy with a second set of handlers, so every
+        // signal was handled twice.
         sleep(1);
-        gdbus_init();
         return FALSE;
     }
 }
 
 void send_message_queue(uint32_t cid) {
-    mqd_t mq;
-    mq = mq_open(CID_DESTINATION(cid), O_WRONLY);
+    pwl_mq_t mq;
+    // Closed after the send; see send_message_reply() in common.c for what
+    // leaking one descriptor per message costs.
+    mq = pwl_mq_open(CID_DESTINATION(cid), 0);
+    if (mq == (pwl_mq_t) -1) {
+        PWL_LOG_ERR("mq_open %s failed: %s", CID_DESTINATION(cid), strerror(errno));
+        return;
+    }
 
     // message to be sent
     msg_buffer_t message;
@@ -349,7 +382,9 @@ void send_message_queue(uint32_t cid) {
     message.sender_id = PWL_MQ_ID_MADPT;
 
     // msgsnd to send message
-    pwl_mq_send_timed(mq, &message, sizeof(message), cid);
+    if (pwl_mq_send(mq, &message, sizeof(message), 0) != 0)
+        PWL_LOG_ERR("request cid %s not sent: %s", cid_name[cid], strerror(errno));
+    pwl_mq_close(mq);
 }
 
 gboolean mbim_init(gboolean boot) {
@@ -368,7 +403,7 @@ gboolean mbim_init(gboolean boot) {
 }
 
 static gpointer msg_queue_thread_func(gpointer data) {
-    mqd_t mq;
+    pwl_mq_t mq;
     struct mq_attr attr;
     msg_buffer_t message;
     pwl_cid_status_t status = PWL_CID_STATUS_OK;
@@ -382,14 +417,26 @@ static gpointer msg_queue_thread_func(gpointer data) {
     attr.mq_curmsgs = 0;
     gboolean has_flash_oem_img = FALSE;
     gboolean efs_recovery_mode = FALSE;
-    /* create the message queue */
-    mq = mq_open(PWL_MQ_PATH_MADPT, O_CREAT | O_RDONLY, 0644, &attr);
+    /* create the message queue, owner-only: a stale queue keeps its old
+     * mode across daemon restarts, so drop it first */
+    mq = pwl_mq_create(PWL_MQ_PATH_MADPT, 0600);   /* drops a stale queue first (F8) */
 
     while (1) {
         ssize_t bytes_read;
 
         /* receive the message */
-        bytes_read = mq_receive(mq, (gchar *)&message, sizeof(message), NULL);
+        bytes_read = pwl_mq_receive(mq, &message, sizeof(message), 0);
+        if (bytes_read < 0) {
+            /* A signal interrupts msgrcv(): receive again. Anything else
+             * (the queue removed under us, a bad message size) would repeat
+             * at once, so log it and wait a second instead of handling the
+             * previous message again. */
+            if (errno != EINTR) {
+                PWL_LOG_ERR("message queue receive failed: %s", strerror(errno));
+                sleep(1);
+            }
+            continue;
+        }
 
         print_message_info(&message);
 
@@ -473,8 +520,14 @@ static gpointer msg_queue_thread_func(gpointer data) {
 
             status = at_cmd_request(at_cmd_map[ATCMD_INDEX_MAP(message.pwl_cid)]);
             timedwait = TRUE; 
-        } else {
+        } else if (message.pwl_cid > PLW_CID_MAX_PREF && message.pwl_cid < PLW_CID_MAX_MADPT) {
             status = at_cmd_request(at_cmd_map[ATCMD_INDEX_MAP(message.pwl_cid)]);
+        } else {
+            // ATCMD_INDEX_MAP would silently map an out-of-range cid to index 1
+            // ("ate"); reject it instead of issuing an unintended AT command.
+            PWL_LOG_ERR("Ignoring out-of-range madpt cid: %d", message.pwl_cid);
+            status = PWL_CID_STATUS_ERROR;
+            timedwait = FALSE;
         }
 
         if (timedwait &&
@@ -635,8 +688,8 @@ static gpointer jp_fcc_thread_func(gpointer data) {
     get_fw_update_status_value(JP_FCC_CONFIG_COUNT, &jp_fcc_config_retry);
     PWL_LOG_INFO("jp fcc config retry %d", jp_fcc_config_retry);
     if (jp_fcc_config_retry > 0 && jp_fcc_config_retry < JP_FCC_CONFIG_RETRY_TH) {
-        jp_fcc_config_retry++;
-        set_fw_update_status_value(JP_FCC_CONFIG_COUNT, jp_fcc_config_retry);
+        // Counted in the file in one step: fwupdate writes this key too.
+        add_fw_update_status_value(JP_FCC_CONFIG_COUNT, 1, &jp_fcc_config_retry);
         jp_fcc_config(TRUE, FALSE, FALSE);
     } else {
         PWL_LOG_INFO("wait for modem to get ready");
@@ -888,11 +941,16 @@ int check_if_mbim_api_exist() {
 gint main() {
     PWL_LOG_INFO("start");
 
+    /* Drop our queue on SIGTERM (stop, restart) so nothing stays in the
+     * kernel. */
+    pwl_mq_unlink_on_term(PWL_MQ_PATH_MADPT);
+
     g_device_type = pwl_get_device_type_await();
     if (g_device_type == PWL_DEVICE_TYPE_UNKNOWN) {
         PWL_LOG_INFO("Unsupported device.");
         return EXIT_SUCCESS;
     }
+    pwl_mm_wait_settled(PWL_MM_SETTLE_WAIT_SEC);   // let ModemManager initialize the module first
 
     pwl_discard_old_messages(PWL_MQ_PATH_MADPT);
 
@@ -912,7 +970,7 @@ gint main() {
         sleep(5);
     }
 
-    GThread *msg_queue_thread = g_thread_new("msg_queue_thread", msg_queue_thread_func, NULL);
+    g_thread_unref(g_thread_new("msg_queue_thread", msg_queue_thread_func, NULL));
 
     signal_callback_t signal_callback;
     signal_callback.callback_notice_module_recovery_finish = signal_callback_notice_module_recovery_finish;
@@ -924,9 +982,9 @@ gint main() {
     PWL_LOG_DEBUG("DBus Service is ready");
 
     if (g_device_type == PWL_DEVICE_TYPE_PCIE) {
-        GThread *recovery_wait_thread = g_thread_new("recovery_wait_thread", recovery_wait_thread_func, NULL);
+        g_thread_unref(g_thread_new("recovery_wait_thread", recovery_wait_thread_func, NULL));
     } else if (g_device_type == PWL_DEVICE_TYPE_USB) {
-        GThread *jp_fcc_thread = g_thread_new("jp_fcc_thread", jp_fcc_thread_func, NULL);
+        g_thread_unref(g_thread_new("jp_fcc_thread", jp_fcc_thread_func, NULL));
     }
 
     if (gp_loop != NULL)
