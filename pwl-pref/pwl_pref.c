@@ -20,9 +20,11 @@
 #include <sys/msg.h>
 #include <string.h>
 
+#include <glib/gstdio.h>
 #include "common.h"
 #include "dbus_common.h"
 #include "log.h"
+#include "pwl_mm.h"
 #include "pwl_pref.h"
 
 // For general mutex usage
@@ -43,8 +45,25 @@ static char *g_oem_version;
 // For pcie device
 static char *g_modem_version;
 static char *g_op_version;
-static char *g_oem_version;
 static char *g_dpv_version;
+
+// The PCIe version strings (AP, modem, OP, OEM, DPV). A buffer is made once
+// and cleared before each query, never freed: the receive thread writes
+// the answer into it, and an answer that comes after its query timed out
+// must not land in memory that was just given back. Every buffer has the
+// same size and a copy is cut to it (the AP buffer used to be 10 bytes,
+// filled with strcpy).
+static void pcie_version_reset(char **buf) {
+    if (*buf == NULL)
+        *buf = malloc(MAX_PCIE_VERSION_LENGTH);
+    if (*buf != NULL)
+        memset(*buf, 0, MAX_PCIE_VERSION_LENGTH);
+}
+
+static void pcie_version_set(char *buf, const char *value) {
+    if (buf != NULL)
+        g_strlcpy(buf, value, MAX_PCIE_VERSION_LENGTH);
+}
 
 // SN and IMEI
 static char g_sn_imei[SN_MAX_LENGTH + IMEI_MAX_LENGTH];
@@ -153,13 +172,17 @@ bool gdbus_init(void) {
 
     do {
         b_ret = TRUE;
-        gp_loop = g_main_loop_new(NULL, FALSE);   /** create main loop, but do not start it.*/
+        /** create main loop once; re-entry (e.g. from dbus_service_is_ready)
+            must not leak the previously allocated loop. */
+        if (gp_loop == NULL)
+            gp_loop = g_main_loop_new(NULL, FALSE);
 
         /** First step: get a connection */
         conn = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &p_conn_error);
 
         if (NULL == p_conn_error) {
             /** Second step: try to get a connection to the given bus.*/
+            g_clear_object(&gp_proxy);   /* drop any stale proxy before re-creating */
             gp_proxy = pwl_core_proxy_new_sync(conn,
                                                G_DBUS_PROXY_FLAGS_NONE,
                                                PWL_GDBUS_NAME,
@@ -168,12 +191,12 @@ bool gdbus_init(void) {
                                                &p_proxy_error);
             if (0 == gp_proxy) {
                 PWL_LOG_ERR("gdbus_init: Failed to create proxy. Reason: %s.", p_proxy_error->message);
-                g_error_free(p_proxy_error);
+                g_clear_error(&p_proxy_error);   /* NULL it: the loop retries with the same pointer */
                 b_ret = FALSE;
             }
         } else {
             PWL_LOG_ERR("gdbus_init: Failed to connect to dbus. Reason: %s.", p_conn_error->message);
-            g_error_free(p_conn_error);
+            g_clear_error(&p_conn_error);
             b_ret = FALSE;
         }
         sleep(1);
@@ -188,29 +211,38 @@ bool gdbus_init(void) {
 }
 
 gboolean dbus_service_is_ready(void) {
+    // Ask the bus driver, not the proxy. The proxy's cached owner comes
+    // from NameOwnerChanged, which GDBus delivers through the main loop,
+    // and the loop is not running yet here (it starts after this wait):
+    // a proxy made before core owned the name stayed at NULL for ever
+    // (pref and fwupdate after a reboot, test-9, 2026-10-21). The proxy
+    // catches up as soon as the loop runs, before any signal from core.
     gchar *owner_name = NULL;
-    owner_name = g_dbus_proxy_get_name_owner((GDBusProxy*)gp_proxy);
+    owner_name = pwl_dbus_name_owner(g_dbus_proxy_get_connection((GDBusProxy*)gp_proxy), PWL_GDBUS_NAME);
     if(NULL != owner_name) {
         PWL_LOG_DEBUG("Owner Name: %s", owner_name);
         g_free(owner_name);
         return true;
     } else {
         PWL_LOG_ERR("Owner Name is NULL.");
+        // Only wait: the handlers registered in gdbus_init() get core's
+        // signals once it owns the name. Running gdbus_init() again here
+        // made a second proxy with a second set of handlers, so every
+        // signal was handled twice.
         sleep(1);
-        for (int i = 0; i < RET_SIGNAL_HANDLE_SIZE; i++) {
-            if (g_ret_signal_handler[i] > 0) {
-                g_signal_handler_disconnect(gp_proxy, g_ret_signal_handler[i]);
-            }
-        }
-        memset(g_ret_signal_handler, 0, sizeof(g_ret_signal_handler));
-        gdbus_init();
         return false;
     }
 }
 
 void send_message_queue(uint32_t cid) {
-    mqd_t mq;
-    mq = mq_open(CID_DESTINATION(cid), O_WRONLY);
+    pwl_mq_t mq;
+    // Closed after the send; see send_message_reply() in common.c for what
+    // leaking one descriptor per message costs.
+    mq = pwl_mq_open(CID_DESTINATION(cid), 0);
+    if (mq == (pwl_mq_t) -1) {
+        PWL_LOG_ERR("mq_open %s failed: %s", CID_DESTINATION(cid), strerror(errno));
+        return;
+    }
 
     // message to be sent
     msg_buffer_t message;
@@ -219,7 +251,9 @@ void send_message_queue(uint32_t cid) {
     message.sender_id = PWL_MQ_ID_PREF;
 
     // msgsnd to send message
-    pwl_mq_send_timed(mq, &message, sizeof(message), cid);
+    if (pwl_mq_send(mq, &message, sizeof(message), 0) != 0)
+        PWL_LOG_ERR("request cid %s not sent: %s", cid_name[cid], strerror(errno));
+    pwl_mq_close(mq);
 }
 
 void signal_callback_get_fw_version(const gchar* arg) {
@@ -241,12 +275,7 @@ void signal_callback_get_fw_version(const gchar* arg) {
         }
     } else if (g_device_type == PWL_DEVICE_TYPE_PCIE) {
         // Get AP version using new at command first
-        if (g_ap_version) {
-            free(g_ap_version);
-            g_ap_version = NULL;
-        }
-        g_ap_version = malloc(MAX_PCIE_AP_VERSION_LENGTH);
-        memset(g_ap_version, 0, MAX_PCIE_AP_VERSION_LENGTH);
+        pcie_version_reset(&g_ap_version);
 
         for (int i = 0; i < 3; i++) {
             send_message_queue(PWL_CID_GET_PCIE_AP_VERSION);
@@ -264,12 +293,7 @@ void signal_callback_get_fw_version(const gchar* arg) {
         }
 
         // Get AP and MD version
-        if (g_modem_version) {
-            free(g_modem_version);
-            g_modem_version = NULL;
-        }
-        g_modem_version = malloc(MAX_PCIE_VERSION_LENGTH);
-        memset(g_modem_version, 0, MAX_PCIE_VERSION_LENGTH);
+        pcie_version_reset(&g_modem_version);
 
         for (int i = 0; i < 3; i++) {
             send_message_queue(PWL_CID_GET_PCIE_DEVICE_VERSION);
@@ -287,12 +311,7 @@ void signal_callback_get_fw_version(const gchar* arg) {
         }
 
         // Get OP version
-        if (g_op_version) {
-            free(g_op_version);
-            g_op_version = NULL;
-        }
-        g_op_version = malloc(MAX_PCIE_VERSION_LENGTH);
-        memset(g_op_version, 0, MAX_PCIE_VERSION_LENGTH);
+        pcie_version_reset(&g_op_version);
 
         for (int i = 0; i < 3; i++) {
             send_message_queue(PWL_CID_GET_PCIE_OP_VERSION);
@@ -309,12 +328,7 @@ void signal_callback_get_fw_version(const gchar* arg) {
         }
 
         // Get OEM version
-        if (g_oem_version) {
-            free(g_oem_version);
-            g_oem_version = NULL;
-        }
-        g_oem_version = malloc(MAX_PCIE_VERSION_LENGTH);
-        memset(g_oem_version, 0, MAX_PCIE_VERSION_LENGTH);
+        pcie_version_reset(&g_oem_version);
 
         for (int i = 0; i < 3; i++) {
             send_message_queue(PWL_CID_GET_PCIE_OEM_VERSION);
@@ -331,12 +345,7 @@ void signal_callback_get_fw_version(const gchar* arg) {
         }
 
         // Get DPV version
-        if (g_dpv_version) {
-            free(g_dpv_version);
-            g_dpv_version = NULL;
-        }
-        g_dpv_version = malloc(MAX_PCIE_VERSION_LENGTH);
-        memset(g_dpv_version, 0, MAX_PCIE_VERSION_LENGTH);
+        pcie_version_reset(&g_dpv_version);
 
         for (int i = 0; i < 3; i++) {
             send_message_queue(PWL_CID_GET_PCIE_DPV_VERSION);
@@ -373,7 +382,15 @@ void signal_callback_get_fw_version(const gchar* arg) {
             }
         }
         if (g_current_carrier_id != -1) {
-            g_need_cxp_reboot = is_need_cxp_reboot(g_current_carrier_id, g_pref_carrier_id);
+            // Only ever set here; pwl-fwupdate's GET_CXP_REBOOT_FLAG clears
+            // it. Recomputing must not clear it: the line below rewrites the
+            // preferred id, so a second run for the same SIM (version
+            // signals come in pairs) compares new to new and would lose the
+            // reboot before pwl-fwupdate asks.
+            if (is_need_cxp_reboot(g_current_carrier_id, g_pref_carrier_id)) {
+                g_atomic_int_set(&g_need_cxp_reboot, TRUE);
+                PWL_LOG_INFO("[CXP] carrier %d -> %d: CXP reboot needed", g_pref_carrier_id, g_current_carrier_id);
+            }
             set_preferred_carrier_id(g_current_carrier_id);
         }
         if (DEBUG) PWL_LOG_DEBUG("[CXP] Need CXP Reboot: %d", g_need_cxp_reboot);
@@ -562,18 +579,30 @@ gboolean is_need_cxp_reboot(int current_carrier_id, int pref_carrier_id) {
     }
 }
 void send_message_queue_with_content(uint32_t cid, char *content) {
-    mqd_t mq;
-    mq = mq_open(CID_DESTINATION(cid), O_WRONLY);
+    pwl_mq_t mq;
+    // Closed after the send; see send_message_reply() in common.c for what
+    // leaking one descriptor per message costs.
+    mq = pwl_mq_open(CID_DESTINATION(cid), 0);
+    if (mq == (pwl_mq_t) -1) {
+        PWL_LOG_ERR("mq_open %s failed: %s", CID_DESTINATION(cid), strerror(errno));
+        return;
+    }
 
     // message to be sent
-    msg_buffer_t message;
+    msg_buffer_t message = {0};
     message.pwl_cid = cid;
     message.status = PWL_CID_STATUS_NONE;
     message.sender_id = PWL_MQ_ID_PREF;
-    strcpy(message.content, content);
+    if (!pwl_msg_set_content(&message, content)) {
+        PWL_LOG_ERR("request cid %s not sent: content does not fit", cid_name[cid]);
+        pwl_mq_close(mq);
+        return;
+    }
 
     // msgsnd to send message
-    pwl_mq_send_timed(mq, &message, sizeof(message), cid);
+    if (pwl_mq_send(mq, &message, sizeof(message), 0) != 0)
+        PWL_LOG_ERR("request cid %s not sent: %s", cid_name[cid], strerror(errno));
+    pwl_mq_close(mq);
 }
 
 gint set_preferred_carrier(char *carrier, int retry_limit) {
@@ -604,8 +633,15 @@ void signal_callback_sim_state_change(gint ready_state) {
     if (g_device_type == PWL_DEVICE_TYPE_USB) {
         switch (ready_state) {
             case PWL_SIM_STATE_INITIALIZED:
-                PWL_LOG_DEBUG("Sim insert");
                 g_is_sim_insert = TRUE;
+                // pwl_core leaves the marker only for a SIM insert; the
+                // module coming back sends INITIALIZED too (2026-11-13).
+                if (!g_file_test(SIM_INSERT_MARKER_FILE, G_FILE_TEST_EXISTS)) {
+                    PWL_LOG_DEBUG("Sim ready, no insert: skip carrier check");
+                    break;
+                }
+                g_remove(SIM_INSERT_MARKER_FILE);
+                PWL_LOG_DEBUG("Sim insert");
                 if (!g_check_sim_carrier_on_going) {
                     g_check_sim_carrier_on_going = TRUE;
 
@@ -662,7 +698,7 @@ void signal_callback_sim_state_change(gint ready_state) {
 
 void get_carrier_from_sim(char *mcc, char *mnc)
 {
-    int line, i, found = 0;
+    int line = 0, i, found = 0;
     char buffer[255];
     char *splitted_str;
     char *carrier_config[4];
@@ -685,12 +721,15 @@ void get_carrier_from_sim(char *mcc, char *mnc)
                 continue;
             i = 0;
             splitted_str = strtok(buffer, ",");
-            while (splitted_str != NULL)
+            while (splitted_str != NULL && i < 4)
             {
                 carrier_config[i] = splitted_str;
                 splitted_str = strtok(NULL, ",");
                 i++;
             }
+            // Need at least mcc, mnc and carrier name columns
+            if (i < 3)
+                continue;
             // Check mcc
             if (strcmp(mcc, carrier_config[0]) != 0)
                 continue;
@@ -701,7 +740,8 @@ void get_carrier_from_sim(char *mcc, char *mnc)
                     continue;
                 else
                 {
-                    strcpy(carrier_name, carrier_config[2]);
+                    strncpy(carrier_name, carrier_config[2], sizeof(carrier_name) - 1);
+                    carrier_name[sizeof(carrier_name) - 1] = '\0';
                     PWL_LOG_DEBUG("carrier_name: %s", carrier_name);
                     found = 1;
                     break;
@@ -811,7 +851,7 @@ static int load_sn_imei_from_file() {
 */
 
 static gpointer msg_queue_thread_func(gpointer data) {
-    mqd_t mq;
+    pwl_mq_t mq;
     struct mq_attr attr;
     msg_buffer_t message;
 
@@ -823,14 +863,26 @@ static gpointer msg_queue_thread_func(gpointer data) {
     char mnc_len_str[2];
     char sim_mcc_mnc[2][4];
     char pref_carrier_id[10] = {0};
-    /* create the message queue */
-    mq = mq_open(PWL_MQ_PATH_PREF, O_CREAT | O_RDONLY, 0644, &attr);
+    /* create the message queue, owner-only: a stale queue keeps its old
+     * mode across daemon restarts, so drop it first */
+    mq = pwl_mq_create(PWL_MQ_PATH_PREF, 0600);   /* drops a stale queue first (F8) */
 
     while (1) {
         ssize_t bytes_read;
 
         /* receive the message */
-        bytes_read = mq_receive(mq, (gchar *)&message, sizeof(message), NULL);
+        bytes_read = pwl_mq_receive(mq, &message, sizeof(message), 0);
+        if (bytes_read < 0) {
+            /* A signal interrupts msgrcv(): receive again. Anything else
+             * (the queue removed under us, a bad message size) would repeat
+             * at once, so log it and wait a second instead of handling the
+             * previous message again. */
+            if (errno != EINTR) {
+                PWL_LOG_ERR("message queue receive failed: %s", strerror(errno));
+                sleep(1);
+            }
+            continue;
+        }
 
         print_message_info(&message);
 
@@ -900,9 +952,15 @@ static gpointer msg_queue_thread_func(gpointer data) {
                 break;
             case PWL_CID_GET_CXP_REBOOT_FLAG:
                 PWL_LOG_DEBUG("[CXP] PWL_CID_GET_CXP_REBOOT_FLAG");
-                if (g_need_cxp_reboot)
+                // Read and clear in one step: pwl-fwupdate keeps a "1" until
+                // it has restarted the module. Left set, the check that runs
+                // after the restart (before the SIM is back and this flag is
+                // recomputed) would get the old "1" and restart the module
+                // again.
+                if (g_atomic_int_compare_and_exchange(&g_need_cxp_reboot, TRUE, FALSE)) {
+                    PWL_LOG_INFO("[CXP] CXP reboot flag handed to pwl-fwupdate");
                     send_message_reply(message.pwl_cid, PWL_MQ_ID_PREF, message.sender_id, PWL_CID_STATUS_OK, "1");
-                else
+                } else
                     send_message_reply(message.pwl_cid, PWL_MQ_ID_PREF, message.sender_id, PWL_CID_STATUS_OK, "0");
                 break;
             case PWL_CID_UPDATE_FW_VER:
@@ -1015,7 +1073,7 @@ static gpointer msg_queue_thread_func(gpointer data) {
                             while (splitted_str != NULL) {
                                 splitted_str = strtok(NULL, "_");
                                 if (splitted_str != NULL) {
-                                    strcpy(g_ap_version, splitted_str);
+                                    pcie_version_set(g_ap_version, splitted_str);
                                     g_ap_version[strcspn(g_ap_version, "\n")] = 0;
                                     PWL_LOG_DEBUG("AP Version [new]: %s", g_ap_version);
                                     break;
@@ -1037,7 +1095,7 @@ static gpointer msg_queue_thread_func(gpointer data) {
                         while (splitted_str != NULL) {
                             splitted_str = strtok(NULL, " ");
                             if (splitted_str != NULL) {
-                                strcpy(g_op_version, splitted_str);
+                                pcie_version_set(g_op_version, splitted_str);
                                 g_op_version[strcspn(g_op_version, "\n")] = 0;
                                 PWL_LOG_DEBUG("OP Version: %s", g_op_version);
                                 break;
@@ -1058,7 +1116,7 @@ static gpointer msg_queue_thread_func(gpointer data) {
                         while (splitted_str != NULL) {
                             splitted_str = strtok(NULL, " ");
                             if (splitted_str != NULL) {
-                                strcpy(g_oem_version, splitted_str);
+                                pcie_version_set(g_oem_version, splitted_str);
                                 g_oem_version[strcspn(g_oem_version, "\n")] = 0;
                                 PWL_LOG_DEBUG("OEM Version: %s", g_oem_version);
                                 break;
@@ -1079,7 +1137,7 @@ static gpointer msg_queue_thread_func(gpointer data) {
                         while (splitted_str != NULL) {
                             splitted_str = strtok(NULL, " ");
                             if (splitted_str != NULL) {
-                                strcpy(g_dpv_version, splitted_str);
+                                pcie_version_set(g_dpv_version, splitted_str);
                                 g_dpv_version[strcspn(g_dpv_version, "\n")] = 0;
                                 PWL_LOG_DEBUG("DPV Version: %s", g_dpv_version);
                                 break;
@@ -1093,12 +1151,19 @@ static gpointer msg_queue_thread_func(gpointer data) {
                 if (message.status == PWL_CID_STATUS_OK) {
                     if (DEBUG) PWL_LOG_DEBUG("PREF Carrier: %s", message.response);
                     char *sub_result = strstr(message.response, "preferred carrier name: ");
-                    if (sub_result) {
+                    char *config_result = sub_result ? strstr(message.response, "preferred config name") : NULL;
+                    if (sub_result && config_result) {
                         int start_pos = sub_result - message.response + strlen("preferred carrier name:  ");
-                        sub_result = strstr(message.response, "preferred config name");
-                        int end_pos = sub_result - message.response;
+                        int end_pos = config_result - message.response;
                         int sub_str_size = end_pos - start_pos - 2;
+                        // Guard against a malformed response producing a negative or
+                        // oversized length (would make strncpy read/write wildly).
+                        if (sub_str_size < 0)
+                            sub_str_size = 0;
+                        if (sub_str_size > (int)sizeof(g_pref_carrier) - 1)
+                            sub_str_size = sizeof(g_pref_carrier) - 1;
                         strncpy(g_pref_carrier, &message.response[start_pos], sub_str_size);
+                        g_pref_carrier[sub_str_size] = '\0';
                         // for (int n = 0; n < MAX_PREFERRED_CARRIER_NUMBER; n++) {
                         //     if (DEBUG) PWL_LOG_DEBUG("Compare: %s with %s", g_pref_carrier, g_preferred_carriers[n]);
                         //     if (strcasecmp(g_pref_carrier, g_preferred_carriers[n]) == 0)
@@ -1159,7 +1224,7 @@ void split_pcie_device_versions(char *sw_version) {
     index = 0;
     splitted_str = strtok(full_version, "_");
     if (splitted_str != NULL)
-        strcpy(g_modem_version, splitted_str);
+        pcie_version_set(g_modem_version, splitted_str);
 
     while(splitted_str != NULL) {
         splitted_str = strtok(NULL, "_");
@@ -1167,7 +1232,7 @@ void split_pcie_device_versions(char *sw_version) {
             // If ap version can't get from new at command, then copy from here.
             if (strlen(g_ap_version) == 0) {
                 PWL_LOG_DEBUG("[Notice] Copy ap version from old at command");
-                strcpy(g_ap_version, splitted_str);
+                pcie_version_set(g_ap_version, splitted_str);
                 g_ap_version[strcspn(g_ap_version, "\n")] = 0;
             }
             break;
@@ -1228,11 +1293,16 @@ void split_fw_versions(char *fw_version) {
 }
 
 gint main() {
+    /* Drop our queue on SIGTERM (stop, restart) so nothing stays in the
+     * kernel. */
+    pwl_mq_unlink_on_term(PWL_MQ_PATH_PREF);
+
     g_device_type = pwl_get_device_type_await();
     if (g_device_type == PWL_DEVICE_TYPE_UNKNOWN) {
         PWL_LOG_INFO("Unsupported device.");
         return 0;
     }
+    pwl_mm_wait_settled(PWL_MM_SETTLE_WAIT_SEC);   // let ModemManager initialize the module first
 
     pwl_discard_old_messages(PWL_MQ_PATH_PREF);
 
@@ -1251,7 +1321,7 @@ gint main() {
 
     gdbus_init();
 
-    GThread *msg_queue_thread = g_thread_new("msg_queue_thread", msg_queue_thread_func, NULL);
+    g_thread_unref(g_thread_new("msg_queue_thread", msg_queue_thread_func, NULL));
 
     while(!dbus_service_is_ready());
 
