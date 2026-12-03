@@ -16,11 +16,18 @@
  */
 
 #include <mqueue.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <time.h>
 #include <stdio.h>
 #include <ctype.h>
 #include "common.h"
 #include "log.h"
+#include <dirent.h>
+#include <errno.h>
+#include <limits.h>
+#include <string.h>
+#include <strings.h>
 
 static pwl_device_type_t g_device_type = PWL_DEVICE_TYPE_UNKNOWN;
 static char *g_subsysid;
@@ -29,165 +36,18 @@ gboolean g_is_iot_ssid = FALSE;
 gboolean g_is_iot_fw = FALSE;
 gboolean g_is_iot_pcie_device = FALSE;
 
-#define IOT_START_INDEX     31
-#define PCIE_IOT_START_INDEX     9
+// SSID tables, generated from Dell's spreadsheets by scripts/ssid_sync.py.
+// Non-IOT entries come first, IOT entries after, so the category is a
+// comparison against the start index. pwl_host_verify.c expands the same
+// lists into their base64 form -- one source, two shapes.
+#define IOT_START_INDEX          PWL_USB_IOT_START_INDEX
+#define PCIE_IOT_START_INDEX     PWL_PCIE_IOT_START_INDEX
 
-char *usb_devices[] = { "0CBD", "0CC1", "0CC4", "0CB5", "0CB7",
-                        "0CB2", "0CB3", "0CB4", "0CB9", "0CBA",
-                        "0CBB", "0CBC", "0CD9", "0CDA", "0CF4",
-                        "0CE8", "0CF9", "0CF5", "0CF6", "0D5F",
-                        "0D60", "0D5C", "0D5E", "0D47", "0D48",
-                        "0D49", "0D61", "0D4D", "0D4E", "0D4F",
-                        "0D65", //index = 30
-                        //=== IOT ===
-                        "0DF4", "0E39", "0E35", "0E1C", "0E38", 
-                        "0E1D", "0E33", "0E1F", "0E8C", "0E8A", 
-                        "0EA3", "0EAA", "0E26", "0E25", "0E23", 
-                        "0E24", "0E29", "0E31", "0E5F", "0E65", 
-                        "0E5B", "0E69", "0E5D", "0E67", "0DF5", 
-                        "0E40", "0E36", "0E1A", "0E1B", "0E1E", 
-                        "0DF3", "0E34", "0E20", "0E8D", "0E8B", 
-                        "0EA4", "0EAB", "0E28", "0E22", "0E21", 
-                        "0E27", "0E2A", "0E32", "0E60", "0E66", 
-                        "0E5C", "0E6A", "0E5E", "0E68", "0EFC", 
-                        "0F00", "0EFF", "0EFB", "0EFE", "0EFD", 
-                        "0EEB", "0EEC", "0EED", "0EEE", "0EEF", 
-                        "0EA7", "0ED7", "0F07", "0EF1", "0EF3", 
-                        "0F08", "0EF2", "0EF4", "0EF5",
-                        // ZXL2_IOT_SSID_Table_20260916
-                        "0F17", "0F0F", "0F15", "0F12", "0F11",
-                        "0F16", "0F0E", "0F14", "0F13", "0F10"
-                     };
+char *usb_devices[]  = { PWL_USB_SSID_LIST(PWL_SSID_PLAIN) };
+char *pcie_devices[] = { PWL_PCIE_SSID_LIST(PWL_SSID_PLAIN) };
 
-char *pcie_devices[] = { "0D4D", "0D4E", "0D4F", "0D65", "0CDD", 
-                         "0CF4", "0CF5", "0CF1", "0CDB",
-                         //======
-                        "0DBD", "0E1A", "0E38", "0E1B", "0E1D", 
-                        "0E1C", "0E1E", "0E33", "0E3C", "0E34", 
-                        "0E3D", "0E3A", "0E3B", "0E1F", "0E20", 
-                        "0E22", "0E21", "0E25", "0E23", "0E24", 
-                        "0E27", "0E31", "0E32", "0E26", "0E28", 
-                        "0E3E", "0E3F", "0E82", "0E83", "0E84", 
-                        "0E85", "0E5F", "0E65", "0E5B", "0E69", 
-                        "0E60", "0E66", "0E5C", "0E6A", "0EA3", 
-                        "0EA4", "0EFB", "0EFE", "0EFC", "0F00"
-                        };
-
-
-const SsidSkuMap ssid_sku_table[] = {
-    { "0CBD", "4131002" },
-    { "0CC1", "4131003" },
-    { "0CC4", "4131003" },
-    { "0CB5", "4131001" },
-    { "0CB7", "4131001" },
-    { "0CB2", "4131001" },
-    { "0CB3", "4131001" },
-    { "0CB4", "4131001" },
-    { "0CB9", "4131001" },
-    { "0CBA", "4131001" },
-    { "0CBB", "4131001" },
-    { "0CBC", "4131001" },
-    { "0CD9", "4131001" },
-    { "0CDA", "4131001" },
-    { "0CF4", "4131007" },
-    { "0CE8", "4131009" },
-    { "0CF9", "4131009" },
-    { "0CF5", "4131008" },
-    { "0CF6", "4131008" },
-    { "0D5F", "4131009" },
-    { "0D60", "4131009" },
-    { "0D5C", "4131009" },
-    { "0D5E", "4131009" },
-    { "0D47", "4131007" },
-    { "0D48", "4131007" },
-    { "0D49", "4131007" },
-    { "0D61", "4131007" },
-    { "0D4D", "4131008" },
-    { "0D4E", "4131008" },
-    { "0D4F", "4131008" },
-    { "0D65", "4131008" },
-    //=== IOT ===
-    { "0DF4", "4131023" },
-    { "0E39", "4131021" },
-    { "0E35", "4131021" },
-    { "0E1C", "4131021" },
-    { "0E38", "4131021" },
-    { "0E1D", "4131022" },
-    { "0E33", "4131021" },
-    { "0E1F", "4131021" },
-    { "0E8C", "4131021" },
-    { "0E8A", "4131023" },
-    { "0EA3", "4131023" },
-    { "0EAA", "4131021" },
-    { "0E26", "4131021" },
-    { "0E25", "4131021" },
-    { "0E23", "4131021" },
-    { "0E24", "4131022" },
-    { "0E29", "4131023" },
-    { "0E31", "4131021" },
-    { "0E5F", "4131021" },
-    { "0E65", "4131021" },
-    { "0E5B", "4131021" },
-    { "0E69", "4131021" },
-    { "0E5D", "4131023" },
-    { "0E67", "4131023" },
-    { "0DF5", "4131027" },
-    { "0E40", "4131026" },
-    { "0E36", "4131026" },
-    { "0E1A", "4131024" },
-    { "0E1B", "4131025" },
-    { "0E1E", "4131026" },
-    { "0DF3", "4131026" },
-    { "0E34", "4131026" },
-    { "0E20", "4131026" },
-    { "0E8D", "4131026" },
-    { "0E8B", "4131027" },
-    { "0EA4", "4131027" },
-    { "0EAB", "4131026" },
-    { "0E28", "4131026" },
-    { "0E22", "4131024" },
-    { "0E21", "4131025" },
-    { "0E27", "4131026" },
-    { "0E2A", "4131027" },
-    { "0E32", "4131026" },
-    { "0E60", "4131026" },
-    { "0E66", "4131026" },
-    { "0E5C", "4131026" },
-    { "0E6A", "4131026" },
-    { "0E5E", "4131027" },
-    { "0E68", "4131027" },
-    { "0EFC", "4131026" },
-    { "0F00", "4131026" },
-    { "0EFF", "4131027" },
-    { "0EFB", "4131021" },
-    { "0EFE", "4131021" },
-    { "0EFD", "4131023" },
-    { "0EEB", "4131022" },
-    { "0EEC", "4131021" },
-    { "0EED", "4131026" },
-    { "0EEE", "4131021" },
-    { "0EEF", "4131026" },
-    { "0EA7", "4131021" },
-    { "0ED7", "4131021" },
-    { "0F07", "4131024" },
-    { "0EF1", "4131026" },
-    { "0EF3", "4131026" },
-    { "0F08", "4131021" },
-    { "0EF2", "4131021" },
-    { "0EF4", "4131021" },
-    { "0EF5", "4131022" },
-    // ZXL2_IOT_SSID_Table_20260916
-    { "0F17", "4131026" },
-    { "0F0F", "4131027" },
-    { "0F15", "4131027" },
-    { "0F12", "4131024" },
-    { "0F11", "4131027" },
-    { "0F16", "4131021" },
-    { "0F0E", "4131023" },
-    { "0F14", "4131023" },
-    { "0F13", "4131021" },
-    { "0F10", "4131023" },
-};
+#define PWL_SSID_SKU_ROW(ssid, sku) { ssid, sku },
+const SsidSkuMap ssid_sku_table[] = { PWL_SSID_SKU_TABLE(PWL_SSID_SKU_ROW) };
 size_t ssid_sku_table_count = sizeof(ssid_sku_table) / sizeof(ssid_sku_table[0]);
 
 gchar* usbid_info[] = {
@@ -215,8 +75,11 @@ gchar* pcieid_info[] = {
 };
 #define PCIEID_LIST_COUNT       (sizeof(pcieid_info) / sizeof(pcieid_info[0]))
 
-#define SUBSYS_ID_QUERY_CMD "udevadm info --query=all --path=/sys/bus/pci/devices/%s | grep PCI_SUBSYS_ID="
 // #define SUBSYS "1028:5933"
+// Where the PCI devices are. The unit tests point this at a fake tree.
+#ifndef PWL_SYSFS_PCI_DEVICES
+#define PWL_SYSFS_PCI_DEVICES "/sys/bus/pci/devices"
+#endif
 static const char *SUBSYS_LIST[] = {
     "1028:5933",
     "1028:5966",
@@ -224,36 +87,44 @@ static const char *SUBSYS_LIST[] = {
 };
 
 gboolean pwl_discard_old_messages(const gchar *path) {
-    mqd_t mq;
+    pwl_mq_t mq;
     struct mq_attr attr;
     msg_buffer_t message;
     unsigned int msg_prio;
     int count = 0;
 
     // Open the message queue
-    mq = mq_open(path, O_RDONLY | O_NONBLOCK);
-    if (mq == (mqd_t) - 1) {
+    mq = pwl_mq_open(path, PWL_MQ_NONBLOCK);
+    if (mq == (pwl_mq_t) - 1) {
         PWL_LOG_ERR("mq_open");
         return 0;
     }
 
     // Get the message queue attributes
-    mq_getattr(mq, &attr);
+    attr.mq_curmsgs = pwl_mq_count(mq);
     
     // Receive and discard old messages
-    while (mq_receive(mq, (gchar *)&message, sizeof(message), &msg_prio) > 0) {
+    while (pwl_mq_receive(mq, &message, sizeof(message), PWL_MQ_NONBLOCK) > 0) {
         count++;
     }
 
     PWL_LOG_INFO("Discarded %d messages", count);
 
     // Close the message queue
-    mq_close(mq);
+    pwl_mq_close(mq);
 
     return 0;
 }
 
 gboolean get_host_info(const gchar *cmd, gchar *buff, gint buff_len) {
+    // Cleared first: this returns TRUE even when the command produced no
+    // output, and every caller then hands buff to filter_host_info_header(),
+    // which runs strstr() over it. Without this that is a strstr() on
+    // uninitialised stack -- it read past the buffer whenever dmidecode was
+    // missing or refused, which is exactly the case the callers are there to
+    // handle.
+    memset(buff, 0, buff_len);
+
     FILE *fp = popen(cmd, "r");
     if (fp == NULL) {
         PWL_LOG_ERR("cmd error!!!");
@@ -286,12 +157,38 @@ gboolean filter_host_info_header(const gchar *header, gchar *info, gchar *buff, 
     return FALSE;
 }
 
+// One line out of a sysfs attribute, newline stripped. FALSE if the file is
+// absent or empty.
+static gboolean read_sysfs_line(const gchar *path, gchar *buff, gint buff_len) {
+    FILE *fp = fopen(path, "r");
+
+    if (fp == NULL)
+        return FALSE;
+
+    if (fgets(buff, buff_len, fp) == NULL) {
+        fclose(fp);
+        buff[0] = '\0';
+        return FALSE;
+    }
+    fclose(fp);
+
+    buff[strcspn(buff, "\n")] = '\0';
+
+    return buff[0] != '\0';
+}
+
+// Same rule as the SKU below: prefer the world-readable sysfs node and keep
+// dmidecode only as a fallback for kernels that do not export it.
 void pwl_get_manufacturer(gchar *buff, gint buff_len) {
     memset(buff, 0, buff_len);
 
+    if (read_sysfs_line(PWL_DMI_VENDOR_PATH, buff, buff_len))
+        return;
+
     gchar manufacturer[INFO_BUFFER_SIZE];
     if (!get_host_info("dmidecode -t 1 | grep 'Manufacturer:'", manufacturer, INFO_BUFFER_SIZE)) {
-        PWL_LOG_ERR("Get Manufacturer failed!");
+        PWL_LOG_ERR("Get Manufacturer failed: %s unreadable and dmidecode did not run",
+                    PWL_DMI_VENDOR_PATH);
     } else {
         if (!filter_host_info_header("Manufacturer: ", manufacturer, buff, buff_len)) {
             PWL_LOG_ERR("Get Manufacturer info failed!");
@@ -299,15 +196,32 @@ void pwl_get_manufacturer(gchar *buff, gint buff_len) {
     }
 }
 
+/*
+ * The SKU decides which firmware a machine is offered, so reading it must not
+ * depend on anything outside the package.
+ *
+ * The kernel already exports the field: /sys/class/dmi/id/product_sku, mode
+ * 0444, readable by anyone, no external tool involved. (Its neighbour
+ * /sys/firmware/dmi/tables/DMI is 0400 -- this one is not.) dmidecode is a
+ * subprocess that has to be installed on the host and needs root to reach
+ * the raw table.
+ *
+ * dmidecode stays as the fallback for a host whose kernel does not export the
+ * file, so this can only add machines that work, never remove any.
+ */
 void pwl_get_skuid(gchar *buff, gint buff_len) {
     memset(buff, 0, buff_len);
 
+    if (read_sysfs_line(PWL_DMI_SKU_PATH, buff, buff_len))
+        return;
+
     gchar skuid[INFO_BUFFER_SIZE];
     if (!get_host_info("dmidecode -t 1 | grep 'SKU Number:'", skuid, INFO_BUFFER_SIZE)) {
-        PWL_LOG_ERR("Get SKU Number failed!");
+        PWL_LOG_ERR("Get SKU Number failed: %s unreadable and dmidecode did not run",
+                    PWL_DMI_SKU_PATH);
     } else {
         if (!filter_host_info_header("SKU Number: ", skuid, buff, buff_len)) {
-            PWL_LOG_ERR("Get SKU Number info failed!");
+            PWL_LOG_ERR("Get SKU Number info failed! (dmidecode output: '%s')", skuid);
         }
     }
 }
@@ -349,77 +263,117 @@ int get_fwupdate_subsysid(char *subsysid) {
     return RET_OK;
 }
 
-gboolean pwl_module_device_id_exist(pwl_device_type_t type, gchar *id) {
-
-    gchar *command = NULL;
-    if (type == PWL_DEVICE_TYPE_USB)
-        command = "lsusb | grep ";
-    else
-        command = "lspci -D -n | grep ";
-
-    gchar cmd[strlen(command) + strlen(id) + 1];
-    memset(cmd, 0, sizeof(cmd));
-    sprintf(cmd, "%s%s", command, id);
-
-    FILE *fp = popen(cmd, "r");
-    if (fp == NULL) {
-        PWL_LOG_ERR("device id check cmd error!!!");
+// USB presence check straight from sysfs: /sys/bus/usb/devices/<dev>/idVendor
+// and idProduct hold the 4-hex-digit ids the kernel enumerated. This replaces
+// `lsusb | grep vid:pid`, which needs the usbutils binary on PATH (absent
+// inside a snap) and a shell for every probe. Read access to /sys/bus/usb is
+// what the strict snap's hardware-observe interface grants (snap_strict G4).
+static gboolean usb_device_present_sysfs(const gchar *vidpid) {
+    gchar want_vid[5] = {0}, want_pid[5] = {0};
+    if (sscanf(vidpid, "%4[0-9a-fA-F]:%4[0-9a-fA-F]", want_vid, want_pid) != 2)
         return FALSE;
+
+    DIR *d = opendir("/sys/bus/usb/devices");
+    if (d == NULL)
+        return FALSE;
+
+    gboolean found = FALSE;
+    struct dirent *e;
+    while (!found && (e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.' || strncmp(e->d_name, "usb", 3) == 0 || strchr(e->d_name, ':'))
+            continue;   // roots hubs and interface nodes carry no idVendor
+
+        gchar path[PATH_MAX], vid[16] = {0}, pid[16] = {0};
+        FILE *fp;
+
+        snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/idVendor", e->d_name);
+        fp = fopen(path, "r");
+        if (fp == NULL) continue;
+        if (fgets(vid, sizeof(vid), fp) == NULL) { fclose(fp); continue; }
+        fclose(fp);
+
+        snprintf(path, sizeof(path), "/sys/bus/usb/devices/%s/idProduct", e->d_name);
+        fp = fopen(path, "r");
+        if (fp == NULL) continue;
+        if (fgets(pid, sizeof(pid), fp) == NULL) { fclose(fp); continue; }
+        fclose(fp);
+
+        vid[strcspn(vid, "\n")] = 0;
+        pid[strcspn(pid, "\n")] = 0;
+        if (strcasecmp(vid, want_vid) == 0 && strcasecmp(pid, want_pid) == 0)
+            found = TRUE;
     }
+    closedir(d);
+    return found;
+}
 
-    char response[200];
-    memset(response, 0, sizeof(response));
-    char *ret = fgets(response, sizeof(response), fp);
+// One sysfs attribute of a PCI device, "0x14c0\n" -> "14c0". FALSE when it
+// cannot be read.
+static gboolean pci_attr_hex(const char *dir, const char *name, char *out, size_t len) {
+    gchar path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s/%s", PWL_SYSFS_PCI_DEVICES, dir, name);
+    FILE *fp = fopen(path, "r");
+    if (fp == NULL)
+        return FALSE;
+    gchar raw[16] = {0};
+    if (fgets(raw, sizeof(raw), fp) == NULL) { fclose(fp); return FALSE; }
+    fclose(fp);
+    raw[strcspn(raw, "\n")] = 0;
+    const char *hex = (strncasecmp(raw, "0x", 2) == 0) ? raw + 2 : raw;
+    if (hex[0] == '\0' || strlen(hex) >= len)
+        return FALSE;
+    strcpy(out, hex);
+    return TRUE;
+}
 
-    pclose(fp);
+// PCIe: the module with this "vendor:device" is on the bus and its subsystem
+// id is one we ship firmware for (SUBSYS_LIST). Sysfs only: the lspci +
+// udevadm pair this replaced is not inside a strict snap, and
+// hardware-observe grants exactly these attributes (snap_strict P1).
+// Remembers the subsystem id for get_fwupdate_subsysid().
+static gboolean pcie_device_present_sysfs(const char *want_id) {
+    DIR *d = opendir(PWL_SYSFS_PCI_DEVICES);
+    if (d == NULL)
+        return FALSE;
 
-    if (ret != NULL && strlen(response) > 0) {
-        if (type == PWL_DEVICE_TYPE_USB) {
-            return TRUE;
-        } else {
-            // check pcie subsys id
-            const char s[2] = " ";
-            char *domain;
-            domain = strtok(response, s);
-            if (!domain) return FALSE;
-
-            char query_cmd[strlen(SUBSYS_ID_QUERY_CMD) + 20];
-            memset(query_cmd, 0, sizeof(query_cmd));
-            sprintf(query_cmd, SUBSYS_ID_QUERY_CMD, domain);
-
-            fp = popen(query_cmd, "r");
-            if (fp == NULL) {
-                PWL_LOG_ERR("device subsys check cmd error!!!");
-                return FALSE;
-            }
-
-            char subsysid[100];
-            memset(subsysid, 0, sizeof(subsysid));
-            char *ret = fgets(subsysid, sizeof(subsysid), fp);
-            pclose(fp);
-
-            if (strlen(subsysid) > 0) {
-                char* subsys = strstr(subsysid, (char *)"PCI_SUBSYS_ID=");
-                id = subsys + strlen((char *)"PCI_SUBSYS_ID=");
-                if (DEBUG) PWL_LOG_DEBUG("[Notice] id: %s", id);
-                for (int i = 0; SUBSYS_LIST[i] != NULL; i++) {
-                    if (strncmp(id, SUBSYS_LIST[i], strlen(SUBSYS_LIST[i])) == 0) {
-                        if (g_subsysid == NULL) {
-                            g_subsysid = malloc(20);
-                            memset(g_subsysid, 0, 20);
-                            strcpy(g_subsysid, id);
-                            if (DEBUG) PWL_LOG_DEBUG("[Notice] g_subsysid: %s", g_subsysid);
-                        }
-                        return TRUE;
-                    }
+    gboolean found = FALSE;
+    struct dirent *e;
+    while (!found && (e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.')
+            continue;
+        gchar vid[8], did[8], svid[8], sdid[8], id[20], subsys[20];
+        if (!pci_attr_hex(e->d_name, "vendor", vid, sizeof(vid)) ||
+            !pci_attr_hex(e->d_name, "device", did, sizeof(did)))
+            continue;
+        snprintf(id, sizeof(id), "%s:%s", vid, did);
+        if (strcasecmp(id, want_id) != 0)
+            continue;
+        if (!pci_attr_hex(e->d_name, "subsystem_vendor", svid, sizeof(svid)) ||
+            !pci_attr_hex(e->d_name, "subsystem_device", sdid, sizeof(sdid)))
+            continue;
+        snprintf(subsys, sizeof(subsys), "%s:%s", svid, sdid);
+        if (DEBUG) PWL_LOG_DEBUG("[Notice] %s is %s, subsystem %s", e->d_name, id, subsys);
+        for (int i = 0; SUBSYS_LIST[i] != NULL; i++) {
+            if (strncasecmp(subsys, SUBSYS_LIST[i], strlen(SUBSYS_LIST[i])) == 0) {
+                if (g_subsysid == NULL) {
+                    g_subsysid = malloc(20);
+                    memset(g_subsysid, 0, 20);
+                    strcpy(g_subsysid, subsys);
+                    if (DEBUG) PWL_LOG_DEBUG("[Notice] g_subsysid: %s", g_subsysid);
                 }
+                found = TRUE;
+                break;
             }
-
-            return FALSE;
         }
     }
+    closedir(d);
+    return found;
+}
 
-    return FALSE;
+gboolean pwl_module_device_id_exist(pwl_device_type_t type, gchar *id) {
+    if (type == PWL_DEVICE_TYPE_USB)
+        return usb_device_present_sysfs(id);
+    return pcie_device_present_sysfs(id);
 }
 
 int get_fw_main_version(const char *input) {
@@ -625,29 +579,36 @@ gboolean cond_wait(pthread_mutex_t *mutex, pthread_cond_t *cond, gint wait_time)
     timeout.tv_sec += wait_time;
 
     int result = pthread_cond_timedwait(cond, mutex, &timeout);
+
+    // Always release the mutex, on both the success and timeout/error paths.
+    // Returning while still holding it (the previous behaviour on timeout)
+    // could deadlock the next cond_wait() caller.
+    pthread_mutex_unlock(mutex);
+
     if (result == ETIMEDOUT || result != 0) {
         if (DEBUG) PWL_LOG_ERR("timed out or error!!!");
         return FALSE;
     }
 
-    pthread_mutex_unlock(mutex);
-
     return TRUE;
 }
 
-int pwl_mq_send_timed(mqd_t mq, const void *msg, size_t len, uint32_t cid) {
-    struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += PWL_MQ_SEND_TIMEOUT_SEC;
-    if (mq_timedsend(mq, msg, len, 0, &deadline) != 0) {
-        // The receiver's queue stayed full for the whole timeout: it is not
-        // draining. Drop the message; the requester's own timeout covers it.
-        int saved = errno;   // logging clobbers it; callers may still want it
-        PWL_LOG_ERR("cid %s not sent: %s", cid_name[cid], strerror(saved));
-        errno = saved;
-        return -1;
+// Copy `content` into a request. Returns FALSE and copies nothing when it
+// does not fit: a cut string must not be sent, a cut SN/IMEI backup is
+// worse than no backup.
+gboolean pwl_msg_set_content(msg_buffer_t *message, const char *content) {
+    if (content == NULL) {
+        PWL_LOG_ERR("request content is NULL");
+        return FALSE;
     }
-    return 0;
+    size_t len = strlen(content);
+    if (len >= sizeof(message->content)) {
+        PWL_LOG_ERR("request content is %zu characters, the limit is %zu",
+                    len, sizeof(message->content) - 1);
+        return FALSE;
+    }
+    memcpy(message->content, content, len + 1);
+    return TRUE;
 }
 
 void send_message_reply(uint32_t cid,
@@ -655,15 +616,26 @@ void send_message_reply(uint32_t cid,
                         uint32_t dest_id,
                         pwl_cid_status_t status,
                         char *msg) {
-    mqd_t mq;
-    mq = mq_open(PWL_MQ_PATH(dest_id), O_WRONLY);
+    pwl_mq_t mq;
+    // Every send opened the queue and never closed it. One descriptor per
+    // message, and a daemon that retries reaches the 1024 limit in about two
+    // minutes -- after which it cannot open a file, run a command, or send
+    // anything, and every symptom looks like something else.
+    mq = pwl_mq_open(PWL_MQ_PATH(dest_id), 0);
+    if (mq == (pwl_mq_t) -1) {
+        PWL_LOG_ERR("mq_open %s failed: %s", PWL_MQ_PATH(dest_id), strerror(errno));
+        return;
+    }
 
     // message to be sent
     msg_buffer_t message;
     message.pwl_cid = cid;
     message.sender_id = sender_id;
     message.status = status;
-    strcpy(message.response, msg);
+    // Bounded: response is PWL_MQ_MAX_RESP bytes and msg comes from the
+    // module (versions, carrier names); a longer one is cut, not written
+    // past the end of the message
+    g_strlcpy(message.response, msg, sizeof(message.response));
 
     if (DEBUG) {
         PWL_LOG_DEBUG("Sending reply msg to %s for cid (%d) %s, status %s (%s)",
@@ -679,7 +651,9 @@ void send_message_reply(uint32_t cid,
     }
 
     // msgsnd to send message
-    pwl_mq_send_timed(mq, &message, sizeof(message), cid);
+    if (pwl_mq_send(mq, &message, sizeof(message), 0) != 0)
+        PWL_LOG_ERR("request cid %s not sent: %s", cid_name[cid], strerror(errno));
+    pwl_mq_close(mq);
 }
 
 void print_message_info(msg_buffer_t* message) {
@@ -727,7 +701,8 @@ gboolean pwl_find_mbim_port(gchar *port_buff_ptr, guint32 port_buff_size) {
     if (strlen(buffer) <= 0)
         return FALSE;
 
-    strncpy(port_buff_ptr, buffer, strlen(buffer));
+    strncpy(port_buff_ptr, buffer, port_buff_size - 1);
+    port_buff_ptr[port_buff_size - 1] = '\0';
 
     return TRUE;
 }
@@ -760,10 +735,15 @@ gboolean pwl_set_command(const gchar *command, gchar **response) {
     gchar line[100];
     memset(line, 0, sizeof(line));
 
+    // Bounded: what does not fit in buff is dropped, not written past it.
+    gboolean cut = FALSE;
     while (fgets(line, sizeof(line), fp) != NULL) {
         //if (DEBUG) PWL_LOG_DEBUG("query resp: %s", line);
-        strcat(buff, line);
+        if (g_strlcat(buff, line, sizeof(buff)) >= sizeof(buff))
+            cut = TRUE;
     }
+    if (cut)
+        PWL_LOG_ERR("Command response longer than %zu bytes, cut", sizeof(buff) - 1);
     pclose(fp);
 
     if (DEBUG) PWL_LOG_DEBUG("Response(%ld): %s", strlen(buff), buff);
@@ -801,97 +781,189 @@ gboolean pwl_set_command_available() {
     return available;
 }
 
-int fw_update_status_init() {
-    FILE *fp = NULL;
+// ---- status files ----------------------------------------------------------
+// fw_update_status, bootup_status and esim_profile_remove_status hold
+// "key=value" lines. Several daemons, and several threads of one daemon,
+// read and write them.
+//
+// A change used to be: read the file, open it again with "w" (which empties
+// it), write it back. A reader in between found an empty file and took every
+// value as 0, a second writer in between wrote back only its own key, and
+// two changes at the same time lost one of them. Power lost in between left
+// the file empty.
+//
+// Now a change is made under a lock, and the new content replaces the file
+// in one step (written beside it, then renamed over it). A reader needs no
+// lock: it sees the whole old file or the whole new one. The lock is on a
+// file of its own, "<file>.lock": the rename gives the status file a new
+// inode each time, so a lock on the status file itself would not hold.
+// flock() also keeps two threads of one process apart, because every call
+// opens the lock file again.
 
-    if (0 == access(FW_UPDATE_STATUS_RECORD, F_OK)) {
-        PWL_LOG_DEBUG("File exist");
-        fp = fopen(FW_UPDATE_STATUS_RECORD, "r");
+// Returns the lock's descriptor, or -1. status_unlock() releases it.
+static int status_lock(const char *path) {
+    g_autofree gchar *lock = g_strdup_printf("%s.lock", path);
+    int fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        PWL_LOG_ERR("Can't open %s: %s", lock, strerror(errno));
+        return -1;
+    }
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR)
+            continue;
+        PWL_LOG_ERR("Can't lock %s: %s", lock, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
 
-        if (fp == NULL) {
-            PWL_LOG_ERR("Open fw_status file error!");
+static void status_unlock(int fd) {
+    if (fd >= 0)
+        close(fd);   // closing the descriptor drops the lock
+}
+
+// Replace PATH with CONTENT in one step. The caller holds the lock.
+static int status_replace(const char *path, const char *content) {
+    g_autofree gchar *tmp = g_strdup_printf("%s.tmp", path);
+    size_t len = strlen(content);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+
+    if (fd < 0) {
+        PWL_LOG_ERR("Can't create %s: %s", tmp, strerror(errno));
+        return -1;
+    }
+    for (size_t done = 0; done < len; ) {
+        ssize_t n = write(fd, content + done, len - done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            PWL_LOG_ERR("Can't write %s: %s", tmp, strerror(errno));
+            close(fd);
+            unlink(tmp);
             return -1;
         }
-        /*
-        get_fw_update_status_value(FIND_FASTBOOT_RETRY_COUNT, &g_check_fastboot_retry_count);
-        get_fw_update_status_value(WAIT_MODEM_PORT_RETRY_COUNT, &g_wait_modem_port_retry_count);
-        get_fw_update_status_value(WAIT_AT_PORT_RETRY_COUNT, &g_wait_at_port_retry_count);
-        get_fw_update_status_value(FW_UPDATE_RETRY_COUNT, &g_fw_update_retry_count);
-        get_fw_update_status_value(DO_HW_RESET_COUNT, &g_do_hw_reset_count);
-        get_fw_update_status_value(NEED_RETRY_FW_UPDATE, &g_need_retry_fw_update);
-        */
-        fclose(fp);
-    } else {
-        PWL_LOG_DEBUG("File not exist");
-        fp = fopen(FW_UPDATE_STATUS_RECORD, "w");
-
-        if (fp == NULL) {
-            PWL_LOG_ERR("Create fw_status file error!");
-            return -1;
-        }
-
-        fprintf(fp, "Find_fastboot_retry_count=0\n");
-        fprintf(fp, "Wait_modem_port_retry_count=0\n");
-        fprintf(fp, "Wait_at_port_retry_count=0\n");
-        fprintf(fp, "Fw_update_retry_count=0\n");
-        fprintf(fp, "Do_hw_reset_count=0\n");
-        fprintf(fp, "Need_retry_fw_update=0\n");
-        fprintf(fp, "jp_fcc_config_count=0\n");
-        fclose(fp);
+        done += (size_t) n;
+    }
+    // On disk before the rename, or a power cut could leave the new name
+    // pointing at an empty file.
+    int synced = fsync(fd);
+    int sync_errno = errno;
+    int closed = close(fd);   // always, also after a failed fsync
+    if (synced != 0 || closed != 0) {
+        PWL_LOG_ERR("Can't finish %s: %s", tmp, strerror(synced != 0 ? sync_errno : errno));
+        unlink(tmp);
+        return -1;
+    }
+    if (rename(tmp, path) != 0) {
+        PWL_LOG_ERR("Can't replace %s: %s", path, strerror(errno));
+        unlink(tmp);
+        return -1;
     }
     return 0;
 }
 
-int set_fw_update_status_value(char *key, int value) {
-    FILE *fp = NULL;
-    char line[STATUS_LINE_LENGTH];
-    char new_value_line[STATUS_LINE_LENGTH];
-    char *new_content = NULL;
+// Create PATH with CONTENT unless it is already there. 0 when the file
+// exists afterwards.
+int pwl_status_file_init(const char *path, const char *content) {
+    int ret = 0;
+    int lock;
 
-    fp = fopen(FW_UPDATE_STATUS_RECORD, "r+");
-    int value_len, file_size, new_file_size;
-    value_len = count_int_length(value);
-    if (fp == NULL) {
-        PWL_LOG_ERR("Open fw_status file error!");
+    // Already there: nothing to do, and no lock needed. This is the usual
+    // case, and it must not fail because the lock file cannot be made.
+    if (access(path, F_OK) == 0)
+        return 0;
+    lock = status_lock(path);
+    if (lock < 0)
+        return -1;
+    // Looked at again under the lock: another daemon may have created it
+    // in between.
+    if (access(path, F_OK) != 0)
+        ret = status_replace(path, content);
+    status_unlock(lock);
+    return ret;
+}
+
+// Set KEY in PATH. With ADD the value is added to what the file holds (a
+// key that is not there counts as 0); the read and the write are one step,
+// so two daemons counting on the same key lose nothing. A key that is not
+// in the file is appended. RESULT, when not NULL, gets the value written.
+static int status_file_change(const char *path, const char *key, int value,
+                              gboolean add, int *result) {
+    g_autofree gchar *old = NULL;
+    g_autoptr(GString) out = g_string_new(NULL);
+    gboolean found = FALSE;
+    int ret;
+    int lock = status_lock(path);
+
+    if (lock < 0)
+        return -1;
+    if (!g_file_get_contents(path, &old, NULL, NULL)) {
+        PWL_LOG_ERR("Can't read %s", path);
+        status_unlock(lock);
         return -1;
     }
-
-    // Check size
-    fseek(fp, 0, SEEK_END);
-    file_size = ftell(fp);
-
-    new_file_size = file_size + value_len + 1;
-    new_content = (char *) malloc(new_file_size);
-    memset(new_content, 0, new_file_size);
-
-    fseek(fp, 0, SEEK_SET);
-    while (fgets(line, STATUS_LINE_LENGTH, fp) != NULL) {
-        if (strstr(line, key)) {
-            sprintf(new_value_line, "%s=%d\n", key, value);
-            strcat(new_content, new_value_line);
+    g_auto(GStrv) lines = g_strsplit(old, "\n", -1);
+    for (int i = 0; lines[i] != NULL; i++) {
+        if (lines[i][0] == '\0')
+            continue;
+        if (strstr(lines[i], key) != NULL) {
+            if (add) {
+                const char *eq = strchr(lines[i], '=');
+                value += eq ? atoi(eq + 1) : 0;
+                add = FALSE;   // a second line with the key gets the same value
+            }
+            g_string_append_printf(out, "%s=%d\n", key, value);
+            found = TRUE;
         } else {
-            strcat(new_content, line);
+            g_string_append_printf(out, "%s\n", lines[i]);
         }
     }
-    fclose(fp);
-    fp = fopen(FW_UPDATE_STATUS_RECORD, "w");
+    if (!found)
+        g_string_append_printf(out, "%s=%d\n", key, value);
+    ret = status_replace(path, out->str);
+    status_unlock(lock);
+    if (ret == 0 && result != NULL)
+        *result = value;
+    return ret;
+}
 
-    if (fp == NULL) {
-        PWL_LOG_ERR("Create fw_status file error!\n");
-        return -1;
-    }
-    fwrite(new_content, sizeof(char), strlen(new_content), fp);
-    free(new_content);
-    fclose(fp);
+int pwl_status_file_set(const char *path, const char *key, int value) {
+    return status_file_change(path, key, value, FALSE, NULL);
+}
 
-    return 0;
+int pwl_status_file_add(const char *path, const char *key, int delta, int *result) {
+    return status_file_change(path, key, delta, TRUE, result);
+}
+
+int fw_update_status_init() {
+    return pwl_status_file_init(FW_UPDATE_STATUS_RECORD,
+                                "Find_fastboot_retry_count=0\n"
+                                "Wait_modem_port_retry_count=0\n"
+                                "Wait_at_port_retry_count=0\n"
+                                "Fw_update_retry_count=0\n"
+                                "Do_hw_reset_count=0\n"
+                                "Need_retry_fw_update=0\n"
+                                "jp_fcc_config_count=0\n"
+                                "Sim_insert_pending=0\n");
+}
+
+int set_fw_update_status_value(char *key, int value) {
+    return pwl_status_file_set(FW_UPDATE_STATUS_RECORD, key, value);
+}
+
+// Add DELTA to KEY in one step; RESULT gets the new value (may be NULL).
+int add_fw_update_status_value(char *key, int delta, int *result) {
+    return pwl_status_file_add(FW_UPDATE_STATUS_RECORD, key, delta, result);
 }
 
 int get_fw_update_status_value(char *key, int *result) {
     FILE *fp = NULL;
     char line[STATUS_LINE_LENGTH];
     char *temp_pos = NULL;
-    char value[5];
+    // 0 when the key is not in the file (one added after the file was
+    // created); 12 bytes hold any int, e.g. a carrier id.
+    char value[12] = {0};
 
     fp = fopen(FW_UPDATE_STATUS_RECORD, "r");
     if (fp == NULL) {
@@ -902,15 +974,14 @@ int get_fw_update_status_value(char *key, int *result) {
     while (fgets(line, STATUS_LINE_LENGTH, fp) != NULL) {
         if (strstr(line, key)) {
             temp_pos = strchr(line, '=');
+            if (temp_pos == NULL)
+                continue;
             ++temp_pos;
-            strncpy(value, temp_pos, strlen(temp_pos));
-            if (NULL != strstr(value, "\r\n"))
-            {
-                PWL_LOG_DEBUG("get result string has carriage return\n");
-                value[strlen(temp_pos)-2] = '\0';
-            } else {
-                value[strlen(temp_pos)-1] = '\0';
-            }
+            // Bounded: a value longer than the buffer is cut, not copied
+            // past its end; the line end (CRLF or LF) is dropped.
+            memset(value, 0, sizeof(value));
+            strncpy(value, temp_pos, sizeof(value) - 1);
+            value[strcspn(value, "\r\n")] = '\0';
         }
     }
     // PWL_LOG_DEBUG("value: %s\n", value);
@@ -920,97 +991,20 @@ int get_fw_update_status_value(char *key, int *result) {
 }
 
 int esim_profile_remove_status_init() {
-    FILE *fp = NULL;
-    if (0 == access(ESIM_PROFILE_REMOVE_RECORD, F_OK)) {
-        PWL_LOG_DEBUG("eSim profile remove record file exist");
-        fp = fopen(ESIM_PROFILE_REMOVE_RECORD, "r");
-
-        if (fp == NULL) {
-            PWL_LOG_ERR("Open eSim profile remove record file error!");
-            return -1;
-        }
-        fclose(fp);
-    } else {
-        PWL_LOG_DEBUG("File not exist");
-        fp = fopen(ESIM_PROFILE_REMOVE_RECORD, "w");
-
-        if (fp == NULL) {
-            PWL_LOG_ERR("Create eSim profile remove record file error!");
-            return -1;
-        }
-        fprintf(fp, "Testprofile_Delete_Counter=0\n");
-        fprintf(fp, "Testprofile_Delete_Done=0\n");
-        fclose(fp);
-    }
-    return 0;
+    return pwl_status_file_init(ESIM_PROFILE_REMOVE_RECORD,
+                                "Testprofile_Delete_Counter=0\n"
+                                "Testprofile_Delete_Done=0\n");
 }
 
 int set_esim_profile_remove_status_value(char *key, int value) {
-    FILE *fp = NULL;
-    char line[STATUS_LINE_LENGTH];
-    char new_value_line[STATUS_LINE_LENGTH];
-    char *new_content = NULL;
-
-    fp = fopen(ESIM_PROFILE_REMOVE_RECORD, "r+");
-    int value_len, file_size, new_file_size;
-    value_len = count_int_length(value);
-    if (fp == NULL) {
-        PWL_LOG_ERR("Open esim profile remove status file error!");
-        return -1;
-    }
-
-    // Check size
-    fseek(fp, 0, SEEK_END);
-    file_size = ftell(fp);
-
-    new_file_size = file_size + value_len + 1;
-    new_content = (char *) malloc(new_file_size);
-    if (new_content == NULL) {
-        PWL_LOG_ERR("malloc new_content failed");
-        fclose(fp);
-        return -1;
-    }
-    memset(new_content, 0, new_file_size);
-
-    fseek(fp, 0, SEEK_SET);
-    while (fgets(line, STATUS_LINE_LENGTH, fp) != NULL) {
-        if (strstr(line, key)) {
-            sprintf(new_value_line, "%s=%d\n", key, value);
-            strcat(new_content, new_value_line);
-        } else {
-            strcat(new_content, line);
-        }
-    }
-    fclose(fp);
-    fp = fopen(ESIM_PROFILE_REMOVE_RECORD, "w");
-
-    if (fp == NULL) {
-        PWL_LOG_ERR("Create esim profile remove status file error!");
-        free(new_content);
-        new_content = NULL;
-        return -1;
-    }
-    size_t written = fwrite(new_content, sizeof(char), strlen(new_content), fp);
-    if (written != strlen(new_content)) {
-        PWL_LOG_ERR("fwrite failed: expected %zu bytes, wrote %zu", strlen(new_content), written);
-        free(new_content);
-        new_content = NULL;
-        fclose(fp);
-        return -1;
-    }
-
-    free(new_content);
-    new_content = NULL;
-    fclose(fp);
-
-    return 0;
+    return pwl_status_file_set(ESIM_PROFILE_REMOVE_RECORD, key, value);
 }
 
 int get_esim_profile_remove_status_value(char *key, int *result) {
     FILE *fp = NULL;
     char line[STATUS_LINE_LENGTH];
     char *temp_pos = NULL;
-    char value[5];
+    char value[5] = {0};
 
     fp = fopen(ESIM_PROFILE_REMOVE_RECORD, "r");
     if (fp == NULL) {
@@ -1021,15 +1015,12 @@ int get_esim_profile_remove_status_value(char *key, int *result) {
     while (fgets(line, STATUS_LINE_LENGTH, fp) != NULL) {
         if (strstr(line, key)) {
             temp_pos = strchr(line, '=');
+            if (temp_pos == NULL)
+                continue;
             ++temp_pos;
-            strncpy(value, temp_pos, strlen(temp_pos));
-            if (NULL != strstr(value, "\r\n"))
-            {
-                PWL_LOG_DEBUG("get result string has carriage return\n");
-                value[strlen(temp_pos)-2] = '\0';
-            } else {
-                value[strlen(temp_pos)-1] = '\0';
-            }
+            strncpy(value, temp_pos, sizeof(value) - 1);
+            value[sizeof(value) - 1] = '\0';
+            value[strcspn(value, "\r\n")] = '\0';
         }
     }
     // PWL_LOG_DEBUG("value: %s\n", value);
@@ -1039,84 +1030,20 @@ int get_esim_profile_remove_status_value(char *key, int *result) {
 }
 
 int bootup_status_init() {
-    FILE *fp = NULL;
-
-    if (0 == access(BOOTUP_STATUS_RECORD, F_OK)) {
-        PWL_LOG_DEBUG("Bootup record file exist");
-        fp = fopen(BOOTUP_STATUS_RECORD, "r");
-
-        if (fp == NULL) {
-            PWL_LOG_ERR("Open bootup state record file error!");
-            return -1;
-        }
-        fclose(fp);
-    } else {
-        PWL_LOG_DEBUG("File not exist");
-        fp = fopen(BOOTUP_STATUS_RECORD, "w");
-
-        if (fp == NULL) {
-            PWL_LOG_ERR("Create bootup state record file error!");
-            return -1;
-        }
-        fprintf(fp, "Bootup_failure_count=0\n");
-        fprintf(fp, "esim_enable=1\n");
-        fclose(fp);
-    }
-    return 0;
+    return pwl_status_file_init(BOOTUP_STATUS_RECORD,
+                                "Bootup_failure_count=0\n"
+                                "esim_enable=1\n");
 }
 
 int set_bootup_status_value(char *key, int value) {
-    FILE *fp = NULL;
-    char line[STATUS_LINE_LENGTH];
-    char new_value_line[STATUS_LINE_LENGTH];
-    char *new_content = NULL;
-
-    fp = fopen(BOOTUP_STATUS_RECORD, "r+");
-    int value_len, file_size, new_file_size;
-    value_len = count_int_length(value);
-    if (fp == NULL) {
-        PWL_LOG_ERR("Open bootup state record file error!");
-        return -1;
-    }
-
-    // Check size
-    fseek(fp, 0, SEEK_END);
-    file_size = ftell(fp);
-
-    new_file_size = file_size + value_len + 1;
-    new_content = malloc(new_file_size);
-    memset(new_content, 0, new_file_size);
-
-    fseek(fp, 0, SEEK_SET);
-    while (fgets(line, STATUS_LINE_LENGTH, fp) != NULL) {
-        if (strstr(line, key)) {
-            sprintf(new_value_line, "%s=%d\n", key, value);
-            strcat(new_content, new_value_line);
-        } else {
-            strcat(new_content, line);
-        }
-    }
-    fclose(fp);
-    fp = fopen(BOOTUP_STATUS_RECORD, "w");
-
-    if (fp == NULL) {
-        PWL_LOG_ERR("Create bootup state record file error!\n");
-        return -1;
-    }
-    fwrite(new_content, sizeof(char), strlen(new_content), fp);
-    free(new_content);
-    fclose(fp);
-
-    return 0;
+    return pwl_status_file_set(BOOTUP_STATUS_RECORD, key, value);
 }
 
 int get_bootup_status_value(char *key, int *result) {
     FILE *fp = NULL;
     char line[STATUS_LINE_LENGTH];
     char *temp_pos = NULL;
-    char value[5];
-
-    memset(value, 0, sizeof(value));
+    char value[5] = {0};
 
     fp = fopen(BOOTUP_STATUS_RECORD, "r");
     if (fp == NULL) {
@@ -1127,14 +1054,12 @@ int get_bootup_status_value(char *key, int *result) {
     while (fgets(line, STATUS_LINE_LENGTH, fp) != NULL) {
         if (strstr(line, key)) {
             temp_pos = strchr(line, '=');
+            if (temp_pos == NULL)
+                continue;
             ++temp_pos;
-            strncpy(value, temp_pos, strlen(temp_pos));
-            if (NULL != strstr(value, "\r\n")) {
-                PWL_LOG_DEBUG("get result string has carriage return\n");
-                value[strlen(temp_pos) - 2] = '\0';
-            } else {
-                value[strlen(temp_pos) - 1] = '\0';
-            }
+            strncpy(value, temp_pos, sizeof(value) - 1);
+            value[sizeof(value) - 1] = '\0';
+            value[strcspn(value, "\r\n")] = '\0';
         }
     }
     // PWL_LOG_DEBUG("value: %s\n", value);
@@ -1147,7 +1072,7 @@ int read_config_from_file(char *file_name, char*key, int *result) {
     FILE *fp = NULL;
     char line[STATUS_LINE_LENGTH];
     char *temp_pos = NULL;
-    char value[5];
+    char value[5] = {0};
 
     fp = fopen(file_name, "r");
     if (fp == NULL) {
@@ -1157,14 +1082,12 @@ int read_config_from_file(char *file_name, char*key, int *result) {
     while (fgets(line, STATUS_LINE_LENGTH, fp) != NULL) {
         if (strstr(line, key)) {
             temp_pos = strchr(line, '=');
+            if (temp_pos == NULL)
+                continue;
             ++temp_pos;
-            strncpy(value, temp_pos, strlen(temp_pos));
-            if (NULL != strstr(value, "\r\n")) {
-                PWL_LOG_DEBUG("get result string has carriage return\n");
-                value[strlen(temp_pos) - 2] = '\0';
-            } else {
-                value[strlen(temp_pos) - 1] = '\0';
-            }
+            strncpy(value, temp_pos, sizeof(value) - 1);
+            value[sizeof(value) - 1] = '\0';
+            value[strcspn(value, "\r\n")] = '\0';
         }
     }
     // PWL_LOG_DEBUG("value: %s\n", value);
@@ -1190,7 +1113,10 @@ int remove_folder(char *path) {
     FILE *fp;
     char *ret;
     char command[128] = {0};
-    sprintf(command, "rm -rf %s", path);
+    if (snprintf(command, sizeof(command), "rm -rf %s", path) >= (int)sizeof(command)) {
+        PWL_LOG_ERR("Path too long to remove: %s", path);
+        return RET_FAILED;
+    }
 
     PWL_LOG_DEBUG("Remove %s", path);
     fp = popen(command, "r");
@@ -1256,4 +1182,119 @@ int split_backup_sn_imei(const char *input, char *sn, char *imei) {
 
 void update_cid_record(pwl_cid_record_t *cid_table, pwl_cid_t cid, pwl_cid_status_t status) {
     cid_table[cid].status = status;
+}
+
+// --- CXP reboot (ZM16, PCIe) -------------------------------------------
+
+// The PCI directory of the t7xx module (vendor 14c0), e.g.
+// "/sys/bus/pci/devices/0000:72:00.0". FALSE when none. It assumes there
+// is one module.
+gboolean pwl_pcie_module_dir(char *out, size_t len) {
+    DIR *d = opendir(PWL_SYSFS_PCI_DEVICES);
+    if (d == NULL)
+        return FALSE;
+    gboolean found = FALSE;
+    struct dirent *e;
+    while (!found && (e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.')
+            continue;
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/%s/vendor", PWL_SYSFS_PCI_DEVICES, e->d_name);
+        FILE *fp = fopen(path, "r");
+        if (fp == NULL)
+            continue;
+        char vid[16] = {0};
+        char *r = fgets(vid, sizeof(vid), fp);
+        fclose(fp);
+        if (r == NULL || strncasecmp(vid, "0x14c0", 6) != 0)
+            continue;
+        int n = snprintf(out, len, "%s/%s", PWL_SYSFS_PCI_DEVICES, e->d_name);
+        found = (n > 0 && (size_t)n < len);
+    }
+    closedir(d);
+    return found;
+}
+
+// TRUE only when the platform has the ACPI power resource MRST for the
+// module. Writing "reset" to t7xx_mode runs MRST._RST; without it the
+// driver stops the module and never brings it back (seen on a platform
+// without MRST). The module's ACPI node (its PCI "firmware_node") links
+// its power resources as LNXPOWER:xx; one of them must have a "path"
+// ending in ".MRST" (for example \_SB_.PC00.RP06.PXSX.MRST).
+// Anything we cannot read counts as "no MRST". On FALSE, WHY (may be NULL)
+// says which: "no MRST" or what could not be read, for the log.
+gboolean pwl_pcie_module_has_mrst(char *why, size_t why_len) {
+    char dev[PATH_MAX], fwnode[PATH_MAX + 16];
+    char dummy[8];
+    if (why == NULL) { why = dummy; why_len = sizeof(dummy); }
+    snprintf(why, why_len, "no MRST power resource");
+    if (!pwl_pcie_module_dir(dev, sizeof(dev))) {
+        snprintf(why, why_len, "no t7xx module under %s", PWL_SYSFS_PCI_DEVICES);
+        return FALSE;
+    }
+    snprintf(fwnode, sizeof(fwnode), "%s/firmware_node", dev);
+    DIR *d = opendir(fwnode);
+    if (d == NULL) {
+        snprintf(why, why_len, "cannot open %s: %s", fwnode, strerror(errno));
+        return FALSE;
+    }
+    gboolean found = FALSE;
+    struct dirent *e;
+    while (!found && (e = readdir(d)) != NULL) {
+        if (strncmp(e->d_name, "LNXPOWER:", 9) != 0)
+            continue;
+        char path[PATH_MAX + 300];
+        snprintf(path, sizeof(path), "%s/%s/path", fwnode, e->d_name);
+        FILE *fp = fopen(path, "r");
+        if (fp == NULL) {
+            snprintf(why, why_len, "cannot read %s: %s", path, strerror(errno));
+            continue;
+        }
+        char acpi[256] = {0};
+        if (fgets(acpi, sizeof(acpi), fp) != NULL) {
+            acpi[strcspn(acpi, "\n")] = 0;
+            size_t n = strlen(acpi);
+            if (n >= 5 && strcmp(acpi + n - 5, ".MRST") == 0)
+                found = TRUE;
+        }
+        fclose(fp);
+    }
+    closedir(d);
+    if (found)
+        why[0] = '\0';
+    return found;
+}
+
+// TRUE when a kernel release string ("6.17.0-1033-oem") is MAJOR.MINOR or
+// newer. A string we cannot parse counts as older.
+gboolean pwl_kernel_release_at_least(const char *release, int major, int minor) {
+    int ma = 0, mi = 0;
+    if (release == NULL || sscanf(release, "%d.%d", &ma, &mi) != 2)
+        return FALSE;
+    return (ma > major) || (ma == major && mi >= minor);
+}
+
+// The current owner of a well-known bus name, asked from the bus driver
+// (org.freedesktop.DBus GetNameOwner), or NULL when nobody owns it. Unlike
+// g_dbus_proxy_get_name_owner() this does not depend on the main loop:
+// the proxy learns about a new owner from NameOwnerChanged, and GDBus
+// delivers that through the main loop only. Caller frees the result.
+gchar *pwl_dbus_name_owner(GDBusConnection *conn, const char *name) {
+    gchar *owner = NULL;
+    GVariant *ret = g_dbus_connection_call_sync(conn,
+                                                "org.freedesktop.DBus",
+                                                "/org/freedesktop/DBus",
+                                                "org.freedesktop.DBus",
+                                                "GetNameOwner",
+                                                g_variant_new("(s)", name),
+                                                G_VARIANT_TYPE("(s)"),
+                                                G_DBUS_CALL_FLAGS_NONE,
+                                                1000,
+                                                NULL,
+                                                NULL);   // an error means: no owner
+    if (ret != NULL) {
+        g_variant_get(ret, "(s)", &owner);
+        g_variant_unref(ret);
+    }
+    return owner;
 }
