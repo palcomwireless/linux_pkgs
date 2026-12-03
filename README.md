@@ -41,7 +41,6 @@ And FCC unlock service is licensed under BSD-3-Clause.
 - sudo apt install pkg-config
 - sudo apt install libglib2.0-dev
 - sudo apt install libmbim-glib-dev
-- sudo apt install libxml2-dev
 - sudo apt install openssl
 
 ## 2. Build
@@ -244,3 +243,29 @@ To install services
       waiting for a module that is still updating, retry an unreadable
       firmware version, give madpt a 30 s MBIM open, and do not treat an
       AT timeout as success.
+
+- version: 4.7.12
+    - Add eight additional supported PCIe SSIDs (DW5933e table 2026-10-27).
+    - SSID tables generated from Dell's spreadsheets, sorted by SSID.
+    - Ubuntu 26.04: read the firmware XML with GLib instead of libxml2.
+    - fwupdate: a firmware XML missing a node no longer crashes it.
+    - D-Bus name com.palcomwireless.pwl.core; only root may call it.
+    - pwl_unlock decrypts in-process, no bash/openssl as root.
+    - ModemManager options through an EnvironmentFile drop-in.
+    - Daemons: no build directory in RUNPATH.
+    - Daemons run in a systemd sandbox, still as root.
+    - Daemons wait for ModemManager to initialize the module.
+    - Module and SKU found through sysfs (dmidecode as a fallback).
+    - IPC: System V message queues instead of POSIX ones.
+    - Dialogs shown in the user session, not from root.
+    - Firmware update: keep ModemManager off until the update finishes.
+    - Firmware update: retry in 30 s when a version cannot be read.
+    - Firmware update: stop asking for the AP version after 20 tries.
+    - Firmware update: close the image files after each flash.
+    - ZM16: recover a module stuck in fastboot.
+    - ZM16 CXP reboot: reset only on kernel 6.12+ with ACPI MRST.
+    - ZM16 CXP reboot: keep ModemManager off, hand the CXP flag out once.
+    - SIM insert: tell a real insert from the module coming back.
+    - Fixes from the 4.7.11 code review (buffers, locks, hooks).
+    - Fixes for hangs, crashes and leaks.
+    - Firmware packing: refuse a ZM16 package with an image checksum missing.
