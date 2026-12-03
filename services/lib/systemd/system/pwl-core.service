@@ -4,7 +4,41 @@ After=ModemManager.service
 
 [Service]
 ExecStart=/opt/pwl/pwl-core/pwl_core
+WorkingDirectory=/opt/pwl
 Restart=on-failure
+
+# --- Hardening (0826b77 F6, part 1) ---
+# Still root on this line: F6 part 2 (a dedicated pwl user) needs a libmbim
+# built with -Dmbim_username=pwl, which the distribution's is not. The rest
+# of F6 applies as on the SNAP line: read-only system, no new privileges,
+# a reduced capability set, device nodes limited to the module's.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/pwl /run/pwl
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+# CAP_DAC_OVERRIDE (only) for the sysfs writes: GPIO reset, PCI remove /
+# rescan and autosuspend_delay_ms.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+UMask=0077
+# ProtectKernelTunables intentionally NOT set: pwl_core writes
+# /sys/class/gpio/* (modem GPIO reset), /sys/bus/pci/rescan and
+# /sys/bus/pci/devices/*/power/autosuspend_delay_ms.
+DevicePolicy=closed
+DeviceAllow=char-ttyUSB rw
+DeviceAllow=char-usb rw
+DeviceAllow=char-wwan_port rw
 
 [Install]
 WantedBy=multi-user.target
