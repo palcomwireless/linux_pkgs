@@ -13,12 +13,22 @@ function copy_files_to_release()
     # copy service files
     mkdir -p ${dpkg_dir}/lib/systemd/
     cp -raf ${root_dir}/services/lib/systemd/system/ ${dpkg_dir}/lib/systemd/
+    cp -raf ${root_dir}/services/lib/systemd/user/ ${dpkg_dir}/lib/systemd/
+
+    # copy per-user dialog agent (renders dialogs for the root daemons)
+    mkdir -p ${dpkg_dir}/usr/libexec/
+    cp -raf ${root_dir}/deb_extra/pwl-dialog-agent ${dpkg_dir}/usr/libexec/
+    chmod 755 ${dpkg_dir}/usr/libexec/pwl-dialog-agent
+
+    # /run/pwl for the sandboxed daemons (tmpfiles.d)
+    mkdir -p ${dpkg_dir}/usr/lib/tmpfiles.d/
+    cp -raf ${root_dir}/deb_extra/pwl-tmpfiles.conf ${dpkg_dir}/usr/lib/tmpfiles.d/pwl.conf
 
     # copy core service files
     mkdir -p ${services_dir}/pwl-core/
     cp -raf ${build_dir}/pwl-core/pwl_core ${services_dir}/pwl-core/pwl_core
     mkdir -p ${dpkg_dir}/usr/share/dbus-1/system.d/
-    cp -raf ${root_dir}/gdbus/com.pwl.core.conf ${dpkg_dir}/usr/share/dbus-1/system.d/
+    cp -raf ${root_dir}/gdbus/com.palcomwireless.pwl.core.conf ${dpkg_dir}/usr/share/dbus-1/system.d/
 
     # copy madpt service files
     mkdir -p ${services_dir}/pwl-madpt/
@@ -42,6 +52,7 @@ function copy_files_to_release()
     # copy udev for mm at port ignore
     mkdir -p ${dpkg_dir}/usr/lib/udev/rules.d/
     cp -raf ${root_dir}/deb_extra/76-pwl.mm-port.rules ${dpkg_dir}/usr/lib/udev/rules.d/
+    cp -raf ${root_dir}/deb_extra/77-pwl-mm-options.rules ${dpkg_dir}/usr/lib/udev/rules.d/
 
     # copy conf file for config of Test options in ModemManager
     mkdir -p ${dpkg_dir}/etc/systemd/system/ModemManager.service.d/
