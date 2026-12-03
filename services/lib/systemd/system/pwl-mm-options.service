@@ -1,0 +1,13 @@
+[Unit]
+Description=PWL ModemManager option setup
+# Pulled in by udev when a PWL WWAN device appears (77-pwl-mm-options.rules).
+# Ordering is best-effort: if ModemManager already started, the helper
+# applies the options with a single try-restart instead.
+Before=ModemManager.service
+
+[Service]
+Type=oneshot
+# Safety net: a oneshot has no start timeout by default; never let this
+# helper block a boot or a package install indefinitely.
+TimeoutStartSec=30
+ExecStart=/opt/pwl/pwl-mm-options.sh
