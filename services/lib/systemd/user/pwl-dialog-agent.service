@@ -1,0 +1,12 @@
+[Unit]
+Description=PWL Dialog Agent (renders PWL service dialogs in the user session)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/libexec/pwl-dialog-agent
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
