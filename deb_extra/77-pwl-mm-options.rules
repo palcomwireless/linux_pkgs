@@ -1,0 +1,5 @@
+# Compute ModemManager options when a PWL WWAN device appears.
+# The helper writes /run/pwl/mm-options for the ModemManager drop-in.
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="413c", ATTR{idProduct}=="8217", TAG+="systemd", ENV{SYSTEMD_WANTS}+="pwl-mm-options.service"
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="413c", ATTR{idProduct}=="81ea", TAG+="systemd", ENV{SYSTEMD_WANTS}+="pwl-mm-options.service"
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x14c0", ATTR{device}=="0x4d75", TAG+="systemd", ENV{SYSTEMD_WANTS}+="pwl-mm-options.service"
